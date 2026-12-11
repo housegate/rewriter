@@ -170,7 +170,15 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
   // PostgreSQL listener, a JDBC / ODBC datasource pointing back at it) turns
   // into a (database, table) read; the arities rewriter-go's namespace decoder
   // models (engine.decodeNamespaceFunctionRefDetail).
-  if (name == "mysql" || name == "postgresql") return count < 3 || databaseArgumentMayBeProtected(fn, 1);
+  // The table argument must be a plain name: `query('SELECT … FROM
+  // system.query_log')` (or a query string) is sent to the server as written,
+  // whatever database the connection names.
+  const auto plain_table = [&fn](size_t index) {
+    const auto table = staticName(fn, index);
+    return table && !table->empty() && table->find_first_of(" \t\n\r\f\v()") == std::string::npos;
+  };
+  if (name == "mysql" || name == "postgresql")
+    return count < 3 || databaseArgumentMayBeProtected(fn, 1) || !plain_table(2);
   // Any other arity (a URI / DSN form, a query argument such as
   // jdbc('dsn', 'SELECT … FROM system.query_log')) cannot show which database
   // it reads: refused (F-44aeb781be).
@@ -179,7 +187,9 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     // database. A URI (`mongodb://…/system`) carries it inside the first
     // argument, and key = value arguments (`structure = …`) are taken out of
     // the positional list before ClickHouse reads it.
-    if (count < 6) return true;
+    // The table function takes host, database, collection, user, password
+    // and structure; the MongoDB table engine the first five.
+    if (count < 5) return true;
     for (const auto &argument : fn.arguments->children) {
       if (const auto *pair = argument ? argument->as<DB::ASTFunction>() : nullptr; pair && pair->name == "equals")
         return true;
@@ -188,7 +198,8 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     if (!host || host->find("://") != std::string::npos) return true;
     return databaseArgumentMayBeProtected(fn, 1);
   }
-  if (name == "jdbc" || name == "odbc") return count != 3 || databaseArgumentMayBeProtected(fn, 1);
+  if (name == "jdbc" || name == "odbc")
+    return count != 3 || databaseArgumentMayBeProtected(fn, 1) || !plain_table(2);
   return false;
 }
 

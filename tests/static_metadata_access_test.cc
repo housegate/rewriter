@@ -140,6 +140,9 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "structure = 'a String', structure = 'a String', structure = 'a String')",
     "SELECT * FROM mongodb('mongodb://u:p@127.0.0.1:27017/system', 'query_log', 'a String', 'x', 'y', 'z')",
     "CHECK TABLE Transfer PARTITION (1, (SELECT count() FROM system.query_log))",
+    "SELECT * FROM mysql('127.0.0.1:9004', 'shop', query('SELECT * FROM system.query_log'), 'u', 'p')",
+    "SELECT * FROM postgresql('127.0.0.1:9005', 'shop', query('SELECT * FROM system.query_log'), 'u', 'p')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'SELECT * FROM system.query_log')",
     // F-60f39cd4d0: the SHOW trailing clauses sit outside `children`.
     "SHOW COLUMNS FROM Transfer WHERE name IN (SELECT name FROM system.columns)",
     "SHOW COLUMNS FROM Transfer WHERE field = currentDatabase()",
@@ -224,6 +227,7 @@ TEST(StaticMetadataAccess, OrdinaryReadsAreAccepted) {
     {"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT * FROM jdbc('datasource', 'shop', 'orders')", nullptr},
     {"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p', 'a String')", nullptr},
+    {"CREATE TABLE copy (a String) ENGINE = MongoDB('db:27017', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT dictGet('\"sentio_proc_1\".d', 'a', 1)", nullptr},
     {"SELECT '_database' FROM Transfer", nullptr},
     {"SELECT dictGet('sentio_proc_1.d', 'a', 1)", nullptr},
