@@ -50,6 +50,14 @@ private:
   bool stopped_ = false;
 };
 
+// Most bytes a replacement pass may produce. Each pass also charges the
+// bytes it writes to the WorkBudget: a short rewritten statement or physical
+// name replaced by a long original one (a 4 MiB comment the rewrite dropped)
+// at every one of thousands of mentions in the error text otherwise expanded
+// it to tens of gigabytes in a single request (security audit 2026-12-11
+// F-cc584a79ef). This cap holds even with the budget disabled.
+inline constexpr size_t kMaxRewrittenErrorBytes = 32u * 1024u * 1024u;
+
 // Largest edit distance buildOffsetMap computes. Its trace keeps (d + 1)^2
 // ints, so this bounds the map's memory at about 16 MiB.
 inline constexpr size_t kMaxOffsetMapEdits = 2048;
@@ -82,13 +90,15 @@ std::optional<size_t> findExact(std::string_view haystack, std::string_view need
 
 // Replaces every occurrence of `sql` in `err`, matched ASCII-case-
 // insensitively with each whitespace run in `sql` matching one or more
-// whitespace characters, by `replacement`. nullopt when the budget runs out.
+// whitespace characters, by `replacement`. nullopt when the budget runs out
+// or the result would exceed kMaxRewrittenErrorBytes.
 std::optional<std::string> replaceSqlBlock(
   std::string_view err, std::string_view sql, std::string_view replacement, WorkBudget &budget);
 
 // Replaces every boundary-delimited, ASCII-case-insensitive mention of
 // `ident` (optionally backtick-quoted) by `replacement`, keeping the boundary
-// character before it. nullopt when the budget runs out.
+// character before it. nullopt when the budget runs out or the result would
+// exceed kMaxRewrittenErrorBytes.
 std::optional<std::string> replaceIdentifier(
   std::string_view err, std::string_view ident, std::string_view replacement, WorkBudget &budget);
 

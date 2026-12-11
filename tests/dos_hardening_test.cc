@@ -13,6 +13,7 @@
 #include <Parsers/ParserQuery.h>
 #include <gtest/gtest.h>
 
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cstdlib>
@@ -386,6 +387,62 @@ TEST(ParseBounds, DepthCheckDescendsIntoFieldOnlyMembers) {
   EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*root, bound), DB::Exception);
 }
 
+// Security audit 2026-12-11 F-60f39cd4d0: ClickHouse keeps the SHOW trailing
+// clauses (WHERE / LIMIT) outside `children`, and the depth check skipped
+// them, so a deep chain there overflowed the stack of the recursive clone /
+// preflight / format walks (SIGSEGV of the shared daemon) in every mode.
+TEST(ParseBounds, DeepShowTrailingClauseIsASyntaxError) {
+  const std::string chain = "1" + repeat("+1", 200000);
+  for (const std::string sql : {"SHOW TABLES WHERE " + chain, "SHOW TABLES FROM tenant1 LIMIT " + chain,
+                                "SHOW COLUMNS FROM events WHERE " + chain, "SHOW COLUMNS FROM events LIMIT " + chain,
+                                "SHOW INDEXES FROM events WHERE " + chain, "SHOW DATABASES WHERE " + chain,
+                                "SHOW DICTIONARIES WHERE " + chain,
+                                // The same class, other statements (agy review of the fix): a row
+                                // policy's filter and CHECK TABLE's PARTITION sit outside `children`.
+                                "CREATE ROW POLICY p ON events FOR SELECT USING " + chain,
+                                "CREATE ROW POLICY p ON events FOR SELECT USING ((1, 2)) = (1, " + chain + ")",
+                                "CHECK TABLE events PARTITION (1, " + chain + ")"}) {
+    SCOPED_TRACE(sql.substr(0, 40));
+    for (const bool dynamic : {true, false}) {
+      const auto t0 = std::chrono::steady_clock::now();
+      const auto resp = rewrite(sql, dynamic);
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::SyntaxError) << resp.message();
+      EXPECT_LT(secondsSince(t0), 10.0);
+    }
+  }
+}
+
+TEST(ParseBounds, DepthCheckDescendsIntoShowTrailingClauses) {
+  const size_t bound = rewriter_handlers::kMaxAstDepth;
+  DB::ASTPtr deep = DB::makeRewriterAST<DB::ASTExpressionList>();
+  for (size_t i = 0; i < bound + 10; ++i) {
+    auto parent = DB::makeRewriterAST<DB::ASTExpressionList>();
+    parent->children.push_back(deep);
+    deep = parent;
+  }
+  auto tables = DB::makeRewriterAST<DB::ASTShowTablesQuery>();
+  tables->where_expression = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*tables, bound), DB::Exception);
+  auto columns = DB::makeRewriterAST<DB::ASTShowColumnsQuery>();
+  columns->limit_length = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*columns, bound), DB::Exception);
+  auto indexes = DB::makeRewriterAST<DB::ASTShowIndexesQuery>();
+  indexes->where_expression = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*indexes, bound), DB::Exception);
+  auto check = DB::makeRewriterAST<DB::ASTCheckTableQuery>();
+  check->partition = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*check, bound), DB::Exception);
+  auto watch = DB::makeRewriterAST<DB::ASTWatchQuery>();
+  watch->limit_length = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*watch, bound), DB::Exception);
+  auto masking = DB::makeRewriterAST<DB::ASTCreateMaskingPolicyQuery>();
+  masking->where_condition = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*masking, bound), DB::Exception);
+  auto row_policy = DB::makeRewriterAST<DB::ASTCreateRowPolicyQuery>();
+  row_policy->filters.emplace_back(DB::RowPolicyFilterType::SELECT_FILTER, deep);
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*row_policy, bound), DB::Exception);
+}
+
 TEST(ParseBounds, DepthCheckVisitsAnAdoptedMemberOnce) {
   // Nested APPLY lambdas, registered: each lambda is both a field and a child.
   // Visiting it through both would double the work per level.
@@ -534,6 +591,53 @@ TEST(ErrorMessageBounds, ManyMentionsInALargeErrorFinishQuickly) {
   EXPECT_LT(secondsSince(t0), 10.0);
   EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success);
   EXPECT_EQ(resp.error_after_rewrite().find("physical_db_1"), std::string::npos);
+}
+
+// Security audit 2026-12-11 F-cc584a79ef: the rewrite drops a multi-MiB
+// comment, so the rewritten statement is short and the original long; an
+// error that mentions the rewritten statement (case-changed, so the exact
+// swap misses and every folded occurrence is replaced) thousands of times
+// expanded to tens of gigabytes, uncharged, and OOM-killed the daemon.
+TEST(ErrorMessageBounds, ReplacementExpansionIsBoundedAndWithheld) {
+  const std::string sql = "SELECT * FROM tenant1.events /*" + std::string(3u * 1024u * 1024u, 'c') + "*/";
+  const auto rw = rewrite(sql);
+  ASSERT_EQ(rw.code(), rewriter::RewriteCode::Success) << rw.message();
+  ASSERT_LT(rw.sql_after_rewrite().size(), 200u) << rw.sql_after_rewrite();
+  std::string folded = rw.sql_after_rewrite();
+  for (auto &c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  ASSERT_NE(folded, rw.sql_after_rewrite());
+  std::string err = "Code: 395. ";
+  while (err.size() + folded.size() + 2 < 1000u * 1000u) err += folded + "; ";
+  for (const char *budget : {"", "0"}) {  // the default budget, then none at all
+    SCOPED_TRACE(budget);
+    std::optional<ScopedEnv> env;
+    if (*budget) env.emplace("REWRITER_ERROR_SCAN_BUDGET", budget);
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto resp = rewriteError(sql, err);
+    EXPECT_LT(secondsSince(t0), 30.0);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success);
+    EXPECT_TRUE(isWithheld(resp)) << resp.message();
+    EXPECT_LT(resp.error_after_rewrite().size(), 1024u);
+  }
+}
+
+TEST(ErrorMessageScan, ReplacementOutputIsCapped) {
+  const std::string big(4u * 1024u * 1024u, 'x');
+  const std::string err = repeat("physical_db_1 ", 64);
+  rewriter_error::WorkBudget unlimited(0);
+  EXPECT_FALSE(rewriter_error::replaceIdentifier(err, "physical_db_1", big, unlimited).has_value());
+  rewriter_error::WorkBudget unlimited2(0);
+  EXPECT_FALSE(rewriter_error::replaceQualifiedIdentifier(repeat("p.`a.b` ", 64), "p.a.b", big, unlimited2).has_value());
+  rewriter_error::WorkBudget unlimited3(0);
+  EXPECT_FALSE(rewriter_error::replaceSqlBlock(repeat("select 1; ", 64), "SELECT 1", big, unlimited3).has_value());
+  // The output bytes are charged to the budget too.
+  rewriter_error::WorkBudget small(1u << 20);
+  EXPECT_FALSE(rewriter_error::replaceIdentifier(repeat("physical_db_1 ", 4), "physical_db_1", std::string(1u << 20, 'y'), small).has_value());
+  // An ordinary expansion still succeeds.
+  rewriter_error::WorkBudget ordinary(0);
+  const auto ok = rewriter_error::replaceIdentifier("Database physical_db_1 does not exist", "physical_db_1", "tenant1", ordinary);
+  ASSERT_TRUE(ok.has_value());
+  EXPECT_EQ(*ok, "Database tenant1 does not exist");
 }
 
 TEST(ErrorMessageBounds, ReplacementTextIsInsertedLiterally) {

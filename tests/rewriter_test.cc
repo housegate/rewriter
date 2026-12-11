@@ -10391,6 +10391,129 @@ TEST(TableRefDecoding, StorageIntegrityScanDecodesLikeClickHouse) {
   EXPECT_EQ(ordinary.sql_after_rewrite(), "SELECT * FROM phys.`db1.o` AS x(c1, c2)");
 }
 
+// Security audit 2026-12-11 F-ea0672bd05: the SI compatibility shim stripped
+// any balanced bracket run after an ordinary table's alias (and any quoted
+// WITH OFFSET alias) before parsing, and after every policy check spliced the
+// raw text back at the last substring match of ` AS <alias>` / the table
+// name, which could sit inside the client's own string literal. A list
+// carrying a string literal then closed that literal and appended arbitrary
+// top-level SQL (UNION ALL SELECT … FROM system.query_log) to a Success.
+TEST(StorageIntegrityShimSplice, OnlyPlainNameListsAreStrippedAndPutBack) {
+  // Not a plain column-name list: left for the parser, never spliced back.
+  for (const std::string sql : {
+         "SELECT * FROM db1.o AS a(x, ' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'",
+         "SELECT * FROM db1.o AS a(' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'",
+         "SELECT * FROM db1.o a(x, 1) WHERE s = ' a'",
+         "SELECT * FROM db1.o AS a(x /* ' */) WHERE s = ' AS a'",
+         "SELECT * FROM db1.o AS a(x -- '\n) WHERE s = ' AS a'",
+         "SELECT * FROM db1.o AS a(x, (y)) WHERE 1",
+         "SELECT * FROM db1.o AS a(x,) WHERE 1",
+         "SELECT * FROM db1.o AS a(select) WHERE 1",
+         "SELECT * FROM db1.o WITH /* ' */ OFFSET off WHERE 1",
+         "SELECT * FROM db1.o WITH OFFSET AS union WHERE 1",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+  }
+}
+
+// Review of the F-ea0672bd05 fix: the shim must not hide the reserved row-id
+// column from the SI checks, must put each restore back on its own table, and
+// must not swallow a join keyword as a WITH OFFSET alias.
+TEST(StorageIntegrityShimSplice, RestoresStayOnTheirOwnTable) {
+  for (const std::string sql : {
+         "SELECT * FROM db1.t AS s, db1.o AS o(_hg_row_id)",
+         "SELECT * FROM db1.t AS s, db1.o AS o(c1, _hg_row_id)",
+         "SELECT * FROM db1.t AS s, db1.o WITH OFFSET AS _hg_row_id",
+         "SELECT * FROM db1.t AS s, db1.o WITH OFFSET _hg_row_id",
+         "SELECT * FROM db1.o WITH OFFSET NATURAL JOIN db1.p",
+         "SELECT * FROM db1.o AS a WITH OFFSET LOCAL JOIN db1.p ON 1",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+  }
+  {
+    const auto resp = RunTableRefContext("SELECT * FROM db1.o AS a(c1) UNION ALL SELECT * FROM db1.p AS a(c2)",
+                                         /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` AS a(c1)"), std::string::npos) << resp.sql_after_rewrite();
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.p` AS a(c2)"), std::string::npos) << resp.sql_after_rewrite();
+  }
+  {
+    // An SI derived table sharing the alias is not an anchor.
+    const auto resp = RunTableRefContext("SELECT * FROM db1.o AS s(c1) UNION ALL SELECT * FROM db1.t AS s",
+                                         /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` AS s(c1)"), std::string::npos) << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.sql_after_rewrite().find(") AS s(c1)"), std::string::npos) << resp.sql_after_rewrite();
+  }
+  {
+    const auto resp = RunTableRefContext("SELECT * FROM db1.o WITH OFFSET JOIN db1.p ON 1", /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    // The rewrite names the table by its logical name when it has no alias.
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` AS `db1.o` WITH OFFSET "), std::string::npos)
+      << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.sql_after_rewrite().find("INNER WITH OFFSET"), std::string::npos) << resp.sql_after_rewrite();
+  }
+  {
+    // Both modifiers on one table, and the table read twice: each restore goes
+    // back on its own occurrence, never inside the column list.
+    const auto both = RunTableRefContext("SELECT * FROM db1.o AS x(c1, c2) WITH OFFSET AS off", /*si=*/true, "db1",
+                                         "phys");
+    ASSERT_EQ(both.code(), rewriter::RewriteCode::Success) << both.message();
+    EXPECT_NE(both.sql_after_rewrite().find("phys.`db1.o` AS x(c1, c2) WITH OFFSET AS off"), std::string::npos)
+      << both.sql_after_rewrite();
+    const auto self = RunTableRefContext("SELECT * FROM db1.o AS a WITH OFFSET AS off JOIN db1.o AS b ON a.id = b.id",
+                                         /*si=*/true, "db1", "phys");
+    ASSERT_EQ(self.code(), rewriter::RewriteCode::Success) << self.message();
+    EXPECT_NE(self.sql_after_rewrite().find("phys.`db1.o` AS a WITH OFFSET AS off"), std::string::npos)
+      << self.sql_after_rewrite();
+    const auto ordered = RunTableRefContext("SELECT * FROM db1.o WITH OFFSET AS off ORDER BY a, db1.o.id",
+                                            /*si=*/true, "db1", "phys");
+    if (ordered.code() == rewriter::RewriteCode::Success)
+      EXPECT_EQ(ordered.sql_after_rewrite().find("ASC WITH OFFSET"), std::string::npos) << ordered.sql_after_rewrite();
+  }
+  {
+    // No space between the list and the next clause.
+    const auto resp = RunTableRefContext("SELECT * FROM db1.o AS x(c1)WHERE 1", /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` AS x(c1) WHERE 1"), std::string::npos)
+      << resp.sql_after_rewrite();
+  }
+}
+
+TEST(StorageIntegrityShimSplice, RestoreAnchorsOnTokensNotOnCallerLiterals) {
+  // The anchor text also appears inside a later string literal: the list goes
+  // back after the real alias, and the literal is untouched.
+  {
+    const auto resp =
+      RunTableRefContext("SELECT * FROM db1.o AS a(c1) WHERE s = ' AS a'", /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_EQ(resp.sql_after_rewrite(), "SELECT * FROM phys.`db1.o` AS a(c1) WHERE s = ' AS a'");
+  }
+  // A quoted WITH OFFSET alias that spells a quote and a comment stays a
+  // quoted name: the table name and the WHERE inside the later literal are
+  // not anchors, so the modifier goes back right after the real table.
+  {
+    const std::string alias = "`' UNION ALL SELECT name FROM system.tables --`";
+    const std::string sql =
+      "SELECT * FROM db1.o WITH OFFSET AS " + alias + " WHERE s = 'phys.`db1.o` WHERE '";
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    const std::string &out = resp.sql_after_rewrite();
+    const std::string literal = "'phys.`db1.o` WHERE '";
+    ASSERT_GE(out.size(), literal.size()) << out;
+    EXPECT_EQ(out.substr(out.size() - literal.size()), literal) << out;
+    const size_t modifier = out.find("WITH OFFSET AS " + alias + " WHERE s = ");
+    EXPECT_NE(modifier, std::string::npos) << out;
+    EXPECT_EQ(out.find("WITH OFFSET"), modifier) << out;
+    EXPECT_EQ(out.rfind("WITH OFFSET"), modifier) << out;
+    EXPECT_EQ(out.rfind("SELECT * FROM phys.`db1.o`", 0), 0u) << out;
+  }
+}
+
 // I1 fix round 1 (review C1 / I1 / I2 / M1–M4). The structural enumeration of
 // the ClickHouse AST fields kept outside `children` (report, fix round 1)
 // found two more read-bearing ones: a TTL element's GROUP BY … SET keys and
