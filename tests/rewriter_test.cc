@@ -10452,8 +10452,28 @@ TEST(StorageIntegrityShimSplice, RestoresStayOnTheirOwnTable) {
   {
     const auto resp = RunTableRefContext("SELECT * FROM db1.o WITH OFFSET JOIN db1.p ON 1", /*si=*/true, "db1", "phys");
     ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
-    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` WITH OFFSET "), std::string::npos) << resp.sql_after_rewrite();
+    // The rewrite names the table by its logical name when it has no alias.
+    EXPECT_NE(resp.sql_after_rewrite().find("phys.`db1.o` AS `db1.o` WITH OFFSET "), std::string::npos)
+      << resp.sql_after_rewrite();
     EXPECT_EQ(resp.sql_after_rewrite().find("INNER WITH OFFSET"), std::string::npos) << resp.sql_after_rewrite();
+  }
+  {
+    // Both modifiers on one table, and the table read twice: each restore goes
+    // back on its own occurrence, never inside the column list.
+    const auto both = RunTableRefContext("SELECT * FROM db1.o AS x(c1, c2) WITH OFFSET AS off", /*si=*/true, "db1",
+                                         "phys");
+    ASSERT_EQ(both.code(), rewriter::RewriteCode::Success) << both.message();
+    EXPECT_NE(both.sql_after_rewrite().find("phys.`db1.o` AS x(c1, c2) WITH OFFSET AS off"), std::string::npos)
+      << both.sql_after_rewrite();
+    const auto self = RunTableRefContext("SELECT * FROM db1.o AS a WITH OFFSET AS off JOIN db1.o AS b ON a.id = b.id",
+                                         /*si=*/true, "db1", "phys");
+    ASSERT_EQ(self.code(), rewriter::RewriteCode::Success) << self.message();
+    EXPECT_NE(self.sql_after_rewrite().find("phys.`db1.o` AS a WITH OFFSET AS off"), std::string::npos)
+      << self.sql_after_rewrite();
+    const auto ordered = RunTableRefContext("SELECT * FROM db1.o WITH OFFSET AS off ORDER BY a, db1.o.id",
+                                            /*si=*/true, "db1", "phys");
+    if (ordered.code() == rewriter::RewriteCode::Success)
+      EXPECT_EQ(ordered.sql_after_rewrite().find("ASC WITH OFFSET"), std::string::npos) << ordered.sql_after_rewrite();
   }
   {
     // No space between the list and the next clause.

@@ -1410,6 +1410,12 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     restore.kind = StorageIntegritySQLCompatibility::Restore::Kind::WithOffset;
     restore.database = bound->database;
     restore.table = bound->table;
+    // The table's own alias, when it has one, picks the right occurrence of
+    // a table read more than once (a self join).
+    if (bound->next + 1 < i && tokens[bound->next].upper == "AS" && identifierToken(tokens[bound->next + 1]))
+      restore.alias = tokens[bound->next + 1].text;
+    else if (bound->next < i && identifierToken(tokens[bound->next]) && !shimRefusedBareName(tokens[bound->next]))
+      restore.alias = tokens[bound->next].text;
     restore.suffix =
       " " + trimCopy(sql.substr(tokens[i].begin, tokens[end_index].end - tokens[i].begin));
     compatibility->restores.push_back(std::move(restore));
@@ -1523,15 +1529,21 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     edits.push_back({tokens[cursor].begin, tokens[close].end});
   }
 
+  // One forward pass. A space keeps the neighbours apart: `AS x(c1)WHERE`
+  // must not read as `AS xWHERE`.
   std::sort(edits.begin(), edits.end(), [](const Edit &left, const Edit &right) {
-    return left.begin > right.begin;
+    return left.begin < right.begin;
   });
+  std::string parse_sql;
+  parse_sql.reserve(sql.size());
+  size_t copied = 0;
   for (const auto &edit : edits) {
-    // A space keeps the neighbours apart: `AS x(c1)WHERE` must not read as
-    // `AS xWHERE`.
-    if (edit.begin <= edit.end && edit.end <= compatibility->parse_sql.size())
-      compatibility->parse_sql.replace(edit.begin, edit.end - edit.begin, " ");
+    if (edit.begin < copied || edit.begin > edit.end || edit.end > sql.size()) continue;
+    parse_sql.append(sql, copied, edit.begin - copied).push_back(' ');
+    copied = edit.end;
   }
+  parse_sql.append(sql, copied, std::string::npos);
+  compatibility->parse_sql = std::move(parse_sql);
   return false;
 }
 
@@ -1580,10 +1592,28 @@ void restoreStorageIntegritySQL(
       candidates.push_back(formatMappedTarget(mapped->second));
       candidates.push_back(mapped->second);
       candidates.push_back(quotePhysical(mapped->second));
+    } else {
+      candidates.push_back(formatMappedTarget(key));
+      candidates.push_back(key);
+      candidates.push_back(quotePhysical(key));
     }
-    candidates.push_back(formatMappedTarget(key));
-    candidates.push_back(key);
-    candidates.push_back(quotePhysical(key));
+    // Which commas separate FROM-list items (a comma elsewhere, in a select
+    // list or a function call, does not precede a table).
+    std::vector<bool> from_comma(tokens.size(), false);
+    {
+      static const std::set<std::string> from_list_ends = {"WHERE", "PREWHERE", "GROUP", "HAVING", "WINDOW",
+        "QUALIFY", "ORDER", "LIMIT", "SETTINGS", "UNION", "INTERSECT", "EXCEPT", "SELECT", "FORMAT"};
+      std::map<int, bool> in_from;
+      for (size_t k = 0; k < tokens.size(); ++k) {
+        const auto &token = tokens[k];
+        if (token.kind == SQLToken::Kind::Word) {
+          if (token.upper == "FROM") in_from[token.depth] = true;
+          else if (from_list_ends.count(token.upper)) in_from[token.depth] = false;
+        }
+        if (symbolIs(token, ",") && in_from[token.depth]) from_comma[k] = true;
+        if (symbolIs(token, ")")) in_from.erase(token.depth + 1);
+      }
+    }
     // Token ranges [first, last] spelling the table, latest first.
     std::vector<std::pair<size_t, size_t>> anchors;
     for (const auto &candidate : candidates) {
@@ -1608,10 +1638,12 @@ void restoreStorageIntegritySQL(
       // In a table position: right after FROM, JOIN or a FROM-list comma.
       if (first == 0) continue;
       const SQLToken &before = tokens[first - 1];
-      if (!symbolIs(before, ",") &&
+      if (!(symbolIs(before, ",") && from_comma[first - 1]) &&
           !(before.kind == SQLToken::Kind::Word && (before.upper == "FROM" || before.upper == "JOIN")))
         continue;
       size_t next = last + 1;
+      // A name followed by `.` or `(` is a qualifier or a call, not the table.
+      if (next < tokens.size() && (symbolIs(tokens[next], ".") || symbolIs(tokens[next], "("))) continue;
       const bool has_alias = next + 1 < tokens.size() && tokens[next].kind == SQLToken::Kind::Word &&
                              tokens[next].upper == "AS" && identifierToken(tokens[next + 1]);
       if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
@@ -1625,12 +1657,16 @@ void restoreStorageIntegritySQL(
       // FINAL, SAMPLE …), before the first clause word or `,` at its depth or
       // the bracket that closes it. A table already carrying one is taken.
       const int depth = tokens[first].depth;
+      if (!restore.alias.empty() && (!has_alias || tokens[next + 1].text != restore.alias)) continue;
       if (has_alias) next += 2;
       size_t k = next;
       for (; k < tokens.size(); ++k) {
+        // A bracket closing the enclosing group has a smaller depth; a
+        // balanced group after the table (an alias column list) is skipped.
         if (tokens[k].depth < depth) break;
         if (tokens[k].depth > depth) continue;
-        if (symbolIs(tokens[k], ",") || symbolIs(tokens[k], ")")) break;
+        if (symbolIs(tokens[k], ")")) continue;
+        if (symbolIs(tokens[k], ",")) break;
         if (tokens[k].kind == SQLToken::Kind::Word && table_expression_ends.count(tokens[k].upper)) break;
       }
       if (k < tokens.size() && tokens[k].kind == SQLToken::Kind::Word && tokens[k].upper == "WITH" &&
@@ -1645,6 +1681,13 @@ void restoreStorageIntegritySQL(
     }
   }
   if (failed) {
+    // Nothing of the discarded Success survives (the maps describe a rewrite
+    // that is not returned).
+    response->clear_table_rewrites();
+    response->clear_database_rewrites();
+    response->clear_original_accessed_tables();
+    response->clear_privileges_deltas();
+    response->clear_failed_cte_aliases();
     response->set_sql_after_rewrite(compatibility.original_sql);
     response->set_statement_type(rewriter::STATEMENT_TYPE_UNSPECIFIED);
     response->set_code(rewriter::RewriteCode::RewriteError);
