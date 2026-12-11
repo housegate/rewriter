@@ -20,6 +20,7 @@
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ASTQueryWithTableAndOutput.h>
 #include <Parsers/ASTRenameQuery.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTShowColumnsQuery.h>
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
@@ -31,6 +32,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "handlers/common.h"
 #include "handlers/table_reference.h"
 
 namespace rewriter_handlers {
@@ -105,9 +107,12 @@ std::optional<std::string> staticName(const DB::ASTFunction &fn, size_t index) {
 
 // Whether a database argument may name a protected database: unreadable, or
 // protected.
+// An empty (or blank) database argument names no database: the connector or
+// server falls back to its default one, which can be a protected database
+// (`jdbc('dsn', '', 'query_log')` reads the DSN's default database).
 bool databaseArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
   const auto database = staticName(fn, index);
-  return !database || isProtectedDatabase(*database);
+  return !database || unquoteName(*database).empty() || isProtectedDatabase(*database);
 }
 
 // Whether a "db.table" (or bare table) argument may name a protected table:
@@ -134,7 +139,7 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     // A two-argument call needs a qualified db.table; a bare name cannot show
     // which database it addresses.
     if (count == 2) return true;
-    return isProtectedDatabase(*second);
+    return unquoteName(*second).empty() || isProtectedDatabase(*second);
   }
   if (name == "merge") {
     // merge(regexp) reads the session database; a database regex or
@@ -169,7 +174,20 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
   // Any other arity (a URI / DSN form, a query argument such as
   // jdbc('dsn', 'SELECT … FROM system.query_log')) cannot show which database
   // it reads: refused (F-44aeb781be).
-  if (name == "mongodb") return count < 6 || databaseArgumentMayBeProtected(fn, 1);
+  if (name == "mongodb") {
+    // Only the positional host / database / collection form names its
+    // database. A URI (`mongodb://…/system`) carries it inside the first
+    // argument, and key = value arguments (`structure = …`) are taken out of
+    // the positional list before ClickHouse reads it.
+    if (count < 6) return true;
+    for (const auto &argument : fn.arguments->children) {
+      if (const auto *pair = argument ? argument->as<DB::ASTFunction>() : nullptr; pair && pair->name == "equals")
+        return true;
+    }
+    const auto host = staticName(fn, 0);
+    if (!host || host->find("://") != std::string::npos) return true;
+    return databaseArgumentMayBeProtected(fn, 1);
+  }
   if (name == "jdbc" || name == "odbc") return count != 3 || databaseArgumentMayBeProtected(fn, 1);
   return false;
 }
@@ -209,6 +227,14 @@ bool isMetadataFunction(const DB::ASTFunction &fn) {
 }
 
 bool nodeReadsMetadata(const DB::IAST &node) {
+  // `SELECT * … SETTINGS asterisk_include_virtual_columns = 1` expands `*` to
+  // the `_database` virtual column, which names the physical database without
+  // appearing in the tree (F-44aeb781be). Refused at any value, in a SETTINGS
+  // clause or a SET statement.
+  if (const auto *set = node.as<DB::ASTSetQuery>()) {
+    for (const auto &change : set->changes)
+      if (lowerAscii(change.name) == "asterisk_include_virtual_columns") return true;
+  }
   if (const auto *table = node.as<DB::ASTTableIdentifier>()) {
     if (isProtectedDatabase(table->getTableId().database_name)) return true;
   }
@@ -262,8 +288,17 @@ bool nodeReadsMetadata(const DB::IAST &node) {
 
 bool anyNodeReadsMetadata(const DB::IAST &node) {
   if (nodeReadsMetadata(node)) return true;
-  return std::any_of(node.children.begin(), node.children.end(),
-                     [](const DB::ASTPtr &child) { return child && anyNodeReadsMetadata(*child); });
+  if (std::any_of(node.children.begin(), node.children.end(),
+                  [](const DB::ASTPtr &child) { return child && anyNodeReadsMetadata(*child); }))
+    return true;
+  // `SHOW COLUMNS FROM t WHERE name IN (SELECT … FROM system.…)`, `CHECK
+  // TABLE t PARTITION ((SELECT … FROM system.…))`: expressions kept outside
+  // `children` (F-60f39cd4d0).
+  bool reads = false;
+  forEachUnadoptedExpression(node, [&reads](const DB::ASTPtr &expression) {
+    if (!reads) reads = anyNodeReadsMetadata(*expression);
+  });
+  return reads;
 }
 
 } // namespace

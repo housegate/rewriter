@@ -405,6 +405,24 @@ TEST(MetadataAccess, DatabaseVirtualColumnIsRefusedInDynamicMode) {
   }
 }
 
+// Security audit 2026-12-11 F-60f39cd4d0: the identity walks read only
+// `children`, and the SHOW trailing clauses sit outside it, so a SHOW COLUMNS
+// / INDEXES WHERE predicate on a bare identity name or `_database` was a
+// LIKE oracle on the physical database or the shared user.
+TEST(MetadataAccess, ShowTrailingClausesAreReadByTheIdentityChecks) {
+  for (const bool si : {false, true}) {
+    for (const std::string sql : {
+           "SHOW COLUMNS FROM tenant1.o WHERE current_database LIKE 'p%'",
+           "SHOW COLUMNS FROM tenant1.o WHERE session_user = 'default'",
+           "SHOW INDEXES FROM tenant1.o WHERE current_database LIKE 'p%'",
+           "SHOW COLUMNS FROM tenant1.o WHERE _database LIKE 'p%'",
+         }) {
+      const auto resp = rewrite(sql, si);
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << " si=" << si << ": " << resp.sql_after_rewrite();
+    }
+  }
+}
+
 TEST(MetadataAccess, OtherCallsAndNamesAreAccepted) {
   // A qualified column, the ordinary-column aliases (user, database: a known
   // residual) and GRANT's CURRENT_USER keyword are not identity references.

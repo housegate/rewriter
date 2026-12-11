@@ -130,6 +130,20 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT _database FROM Transfer",
     "SELECT `_database` FROM Transfer",
     "SELECT a FROM Transfer WHERE _database != ''",
+    "SELECT * FROM Transfer SETTINGS asterisk_include_virtual_columns = 1",
+    "SET asterisk_include_virtual_columns = 1",
+    "SELECT * FROM jdbc('datasource', '', 'query_log')",
+    "SELECT * FROM odbc('DSN=loopback', ' ', 'query_log')",
+    "SELECT * FROM mysql('127.0.0.1:9004', '', 'query_log', 'u', 'p')",
+    "SELECT * FROM remote('localhost:9000', '', 'query_log')",
+    "SELECT * FROM mongodb('mongodb://u:p@127.0.0.1:27017/system', 'query_log', structure = 'a String', "
+    "structure = 'a String', structure = 'a String', structure = 'a String')",
+    "SELECT * FROM mongodb('mongodb://u:p@127.0.0.1:27017/system', 'query_log', 'a String', 'x', 'y', 'z')",
+    "CHECK TABLE Transfer PARTITION (1, (SELECT count() FROM system.query_log))",
+    // F-60f39cd4d0: the SHOW trailing clauses sit outside `children`.
+    "SHOW COLUMNS FROM Transfer WHERE name IN (SELECT name FROM system.columns)",
+    "SHOW COLUMNS FROM Transfer WHERE field = currentDatabase()",
+    "SHOW INDEXES FROM Transfer WHERE key_name IN (SELECT name FROM system.tables)",
     // String lookups.
     "SELECT dictGet('system.x', 'a', 1)",
     "SELECT dictGet(concat('sys', 'tem.x'), 'a', 1)",

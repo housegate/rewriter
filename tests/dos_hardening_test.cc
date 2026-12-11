@@ -396,7 +396,12 @@ TEST(ParseBounds, DeepShowTrailingClauseIsASyntaxError) {
   for (const std::string sql : {"SHOW TABLES WHERE " + chain, "SHOW TABLES FROM tenant1 LIMIT " + chain,
                                 "SHOW COLUMNS FROM events WHERE " + chain, "SHOW COLUMNS FROM events LIMIT " + chain,
                                 "SHOW INDEXES FROM events WHERE " + chain, "SHOW DATABASES WHERE " + chain,
-                                "SHOW DICTIONARIES WHERE " + chain}) {
+                                "SHOW DICTIONARIES WHERE " + chain,
+                                // The same class, other statements (agy review of the fix): a row
+                                // policy's filter and CHECK TABLE's PARTITION sit outside `children`.
+                                "CREATE ROW POLICY p ON events FOR SELECT USING " + chain,
+                                "CREATE ROW POLICY p ON events FOR SELECT USING ((1, 2)) = (1, " + chain + ")",
+                                "CHECK TABLE events PARTITION (1, " + chain + ")"}) {
     SCOPED_TRACE(sql.substr(0, 40));
     for (const bool dynamic : {true, false}) {
       const auto t0 = std::chrono::steady_clock::now();
@@ -424,6 +429,18 @@ TEST(ParseBounds, DepthCheckDescendsIntoShowTrailingClauses) {
   auto indexes = DB::makeRewriterAST<DB::ASTShowIndexesQuery>();
   indexes->where_expression = deep;
   EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*indexes, bound), DB::Exception);
+  auto check = DB::makeRewriterAST<DB::ASTCheckTableQuery>();
+  check->partition = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*check, bound), DB::Exception);
+  auto watch = DB::makeRewriterAST<DB::ASTWatchQuery>();
+  watch->limit_length = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*watch, bound), DB::Exception);
+  auto masking = DB::makeRewriterAST<DB::ASTCreateMaskingPolicyQuery>();
+  masking->where_condition = deep;
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*masking, bound), DB::Exception);
+  auto row_policy = DB::makeRewriterAST<DB::ASTCreateRowPolicyQuery>();
+  row_policy->filters.emplace_back(DB::RowPolicyFilterType::SELECT_FILTER, deep);
+  EXPECT_THROW(rewriter_handlers::checkPolicyAstDepth(*row_policy, bound), DB::Exception);
 }
 
 TEST(ParseBounds, DepthCheckVisitsAnAdoptedMemberOnce) {
