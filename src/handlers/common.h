@@ -12,12 +12,17 @@
 #include <Common/Exception.h>
 #include <Core/Defines.h>
 #include <Parsers/ASTAlterQuery.h>
+#include <Parsers/ASTBackupQuery.h>
+#include <Parsers/ASTCheckQuery.h>
 #include <Parsers/ASTColumnsTransformers.h>
 #include <Parsers/ASTShowColumnsQuery.h>
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTTTLElement.h>
+#include <Parsers/ASTWatchQuery.h>
 #include <Parsers/ASTWindowDefinition.h>
+#include <Parsers/Access/ASTCreateMaskingPolicyQuery.h>
+#include <Parsers/Access/ASTCreateRowPolicyQuery.h>
 #include <Parsers/IAST.h>
 #include <Parsers/IParser.h>
 #include <Parsers/IdentifierQuotingStyle.h>
@@ -62,15 +67,7 @@ inline std::string formatAst(const DB::ASTPtr &ast) {
 //  - ASTWindowListElement::definition (a WINDOW clause; clone() adds it);
 //  - ASTColumnsApplyTransformer::lambda / parameters (`APPLY(x -> …)`);
 //  - ASTTTLElement::group_by_key / group_by_assignments (TTL `GROUP BY … SET
-//    …`) and recompression_codec (`RECOMPRESS CODEC(…)`);
-//  - ASTShowTablesQuery / ASTShowColumnsQuery::where_expression and
-//    limit_length, ASTShowIndexesQuery::where_expression (the SHOW trailing
-//    clauses). Left out, checkPolicyAstDepth never bounded them, so a deep
-//    `SHOW TABLES WHERE 1+1+…` overflowed the stack of the recursive walks
-//    that follow, and the children-only walkers (bare deployment identity,
-//    metadata access) never read them (security audit 2026-12-11
-//    F-60f39cd4d0). Their clone() shares these members with the original,
-//    as it did before they were adopted.
+//    …`) and recompression_codec (`RECOMPRESS CODEC(…)`).
 // ClickHouse 26.8 keeps ASTAlterCommand::refresh (`ALTER … MODIFY REFRESH …
 // DEPENDS ON …`, adopted here up to 26.3) in `children`, and its clone()
 // deep-copies it.
@@ -96,7 +93,25 @@ inline void forEachFieldOnlyMember(const DB::IAST &node, F &&f) {
     for (const auto &key : ttl->group_by_key) visit(key);
     for (const auto &assignment : ttl->group_by_assignments) visit(assignment);
     visit(ttl->recompression_codec);
-  } else if (const auto *show_tables = node.as<DB::ASTShowTablesQuery>()) {
+  }
+}
+
+// The SHOW trailing clauses ClickHouse keeps outside `children`:
+// ASTShowTablesQuery / ASTShowColumnsQuery::where_expression and
+// limit_length, ASTShowIndexesQuery::where_expression. They are not adopted
+// as children: the table-reference policy reads them on purpose, through
+// forEachChild, as clauses the SHOW handlers judge (R7), and adopting them
+// would change which check answers first. Every walk that must see the whole
+// tree visits them explicitly: the depth check below (a deep `SHOW TABLES
+// WHERE 1+1+…` overflowed the stack of the recursive walks that follow it,
+// security audit 2026-12-11 F-60f39cd4d0), the metadata-access walk and the
+// deployment-identity walks.
+template <typename F>
+inline void forEachShowTrailingClause(const DB::IAST &node, F &&f) {
+  const auto visit = [&f](const DB::ASTPtr &clause) {
+    if (clause) f(clause);
+  };
+  if (const auto *show_tables = node.as<DB::ASTShowTablesQuery>()) {
     visit(show_tables->where_expression);
     visit(show_tables->limit_length);
   } else if (const auto *show_columns = node.as<DB::ASTShowColumnsQuery>()) {
@@ -104,6 +119,39 @@ inline void forEachFieldOnlyMember(const DB::IAST &node, F &&f) {
     visit(show_columns->limit_length);
   } else if (const auto *show_indexes = node.as<DB::ASTShowIndexesQuery>()) {
     visit(show_indexes->where_expression);
+  }
+}
+
+// Every expression ClickHouse's parser keeps outside `children` in a
+// statement no handler models: the SHOW trailing clauses above, a row
+// policy's USING / WITH CHECK filters, a masking policy's UPDATE assignments
+// and WHERE, CHECK TABLE's PARTITION, WATCH's LIMIT and BACKUP / RESTORE's
+// partitions, SETTINGS and cluster host ids. None is adopted as a child (the
+// table-reference policy answers these statements as wholes), but each can
+// hold an arbitrarily deep expression that clone() and the formatter recurse
+// into, so the depth check, the metadata-access walk and the identity walks
+// visit them (security audit 2026-12-11 F-60f39cd4d0).
+template <typename F>
+inline void forEachUnadoptedExpression(const DB::IAST &node, F &&f) {
+  const auto visit = [&f](const DB::ASTPtr &expression) {
+    if (expression) f(expression);
+  };
+  forEachShowTrailingClause(node, visit);
+  if (const auto *row_policy = node.as<DB::ASTCreateRowPolicyQuery>()) {
+    for (const auto &filter : row_policy->filters) visit(filter.second);
+  } else if (const auto *masking = node.as<DB::ASTCreateMaskingPolicyQuery>()) {
+    visit(masking->update_assignments);
+    visit(masking->where_condition);
+  } else if (const auto *check = node.as<DB::ASTCheckTableQuery>()) {
+    visit(check->partition);
+  } else if (const auto *watch = node.as<DB::ASTWatchQuery>()) {
+    visit(watch->limit_length);
+  } else if (const auto *backup = node.as<DB::ASTBackupQuery>()) {
+    for (const auto &element : backup->elements)
+      if (element.partitions)
+        for (const auto &partition : *element.partitions) visit(partition);
+    visit(backup->settings);
+    visit(backup->cluster_host_ids);
   }
 }
 
@@ -124,7 +172,8 @@ inline constexpr size_t kMaxParserBacktracks = DB::DBMS_DEFAULT_MAX_PARSER_BACKT
 inline constexpr size_t kMaxAstDepth = 1000;
 
 // IAST::checkDepth for a tree that may hold field-only members: iterative,
-// and it descends into those members as well as `children`, so the recursive
+// and it descends into those members and the unadopted expressions
+// (forEachUnadoptedExpression) as well as `children`, so the recursive
 // walks that follow (clone, registerFieldOnlyChildren, the policy walkers) see
 // a bounded tree whether or not it is registered yet. Throws TOO_DEEP_AST.
 inline void checkPolicyAstDepth(const DB::IAST &root, size_t max_depth) {
@@ -137,6 +186,10 @@ inline void checkPolicyAstDepth(const DB::IAST &root, size_t max_depth) {
     for (const auto &child : node->children)
       if (child) stack.emplace_back(child.get(), depth + 1);
     forEachFieldOnlyMember(*node, [&stack, depth](const DB::ASTPtr &field) { stack.emplace_back(field.get(), depth + 1); });
+    forEachUnadoptedExpression(*node, [&stack, depth, node](const DB::ASTPtr &expression) {
+      if (std::find(node->children.begin(), node->children.end(), expression) == node->children.end())
+        stack.emplace_back(expression.get(), depth + 1);
+    });
   }
 }
 

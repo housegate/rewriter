@@ -78,12 +78,10 @@ bool surfaceActive(const TableRewriteSelection &sel) {
 }
 
 // Visits every child of `node`, and the AST-valued fields ClickHouse keeps
-// outside `children` (the SHOW trailing clauses) that are not adopted yet.
-// A registered tree holds them as children (registerFieldOnlyChildren), so
-// each is visited once.
+// outside `children` (the SHOW trailing clauses).
 void forEachChild(const DB::IAST &node, const std::function<void(const DB::ASTPtr &)> &visit) {
   for (const auto &child : node.children) visit(child);
-  forEachFieldOnlyMember(node, [&visit](const DB::ASTPtr &field) { visit(field); });
+  forEachShowTrailingClause(node, [&visit](const DB::ASTPtr &clause) { visit(clause); });
 }
 
 // An alias written as a query parameter (`AS {name:Identifier}`). ClickHouse's
@@ -1614,6 +1612,9 @@ std::optional<std::string> firstBareDeploymentIdentityName(const DB::ASTPtr &ast
       return apply->func_name;
     for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
       if (*it) stack.push_back(it->get());
+    // A SHOW COLUMNS … WHERE current_database LIKE 'p%' is an oracle on the
+    // name (security audit 2026-12-11 F-60f39cd4d0).
+    forEachUnadoptedExpression(*node, [&stack](const DB::ASTPtr &expression) { stack.push_back(expression.get()); });
   }
   // An INSERT's inline Values text, which the parser keeps as raw bytes: the
   // Values reader evaluates its expressions (measured: `INSERT INTO t (s)
@@ -1682,6 +1683,7 @@ std::optional<std::string> firstDeploymentIdentityColumn(const DB::ASTPtr &ast) 
       return id->name_parts.back();
     for (auto it = node->children.rbegin(); it != node->children.rend(); ++it)
       if (*it) stack.push_back(it->get());
+    forEachUnadoptedExpression(*node, [&stack](const DB::ASTPtr &expression) { stack.push_back(expression.get()); });
   }
   return std::nullopt;
 }

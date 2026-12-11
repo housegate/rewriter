@@ -431,7 +431,7 @@ bool shimRefusedBareName(const SQLToken &token) {
     "SETTINGS", "UNION", "INTERSECT", "EXCEPT", "USING", "ON", "FORMAT", "WINDOW", "QUALIFY",
     "INTO", "FETCH", "ARRAY", "LEFT", "RIGHT", "INNER", "FULL", "CROSS", "GLOBAL", "ANY",
     "ALL", "ASOF", "SEMI", "ANTI", "ONLY", "PASTE", "JOIN", "FINAL", "SAMPLE", "LIKE",
-    "ILIKE", "NOT", "IN"};
+    "ILIKE", "NOT", "IN", "NATURAL", "LOCAL", "OUTER", "STREAM"};
   return token.kind == SQLToken::Kind::Word && refused.count(token.upper) > 0;
 }
 
@@ -1394,11 +1394,13 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     if (end_index + 2 < tokens.size() && tokens[end_index + 1].upper == "AS" &&
         identifierToken(tokens[end_index + 2])) {
       // `WITH OFFSET AS <keyword>` is not a form the shim puts back: leave it
-      // to the parser, which refuses it.
-      if (shimRefusedBareName(tokens[end_index + 2])) continue;
+      // to the parser, which refuses it. Nor is the reserved row-id column,
+      // which the SI checks must see (F-ea0672bd05).
+      if (shimRefusedBareName(tokens[end_index + 2]) || tokens[end_index + 2].text == rid) continue;
       end_index += 2;
     } else if (end_index + 1 < tokens.size() && identifierToken(tokens[end_index + 1]) &&
                !shimRefusedBareName(tokens[end_index + 1])) {
+      if (tokens[end_index + 1].text == rid) continue;
       ++end_index;
     }
     // The stripped text is restored verbatim after the policy checks: it must
@@ -1505,7 +1507,8 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     bool plain_names = close > cursor + 1 && tokensJoinedByWhitespace(sql, tokens, cursor, close);
     for (size_t k = cursor + 1; plain_names && k < close; ++k) {
       const bool name_slot = (k - cursor) % 2 == 1;
-      plain_names = name_slot ? identifierToken(tokens[k]) && !shimRefusedBareName(tokens[k])
+      plain_names = name_slot ? identifierToken(tokens[k]) && !shimRefusedBareName(tokens[k]) &&
+                                  tokens[k].text != rid
                               : symbolIs(tokens[k], ",");
     }
     if (plain_names) plain_names = (close - cursor) % 2 == 0;  // ends on a name
@@ -1524,8 +1527,10 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     return left.begin > right.begin;
   });
   for (const auto &edit : edits) {
+    // A space keeps the neighbours apart: `AS x(c1)WHERE` must not read as
+    // `AS xWHERE`.
     if (edit.begin <= edit.end && edit.end <= compatibility->parse_sql.size())
-      compatibility->parse_sql.erase(edit.begin, edit.end - edit.begin);
+      compatibility->parse_sql.replace(edit.begin, edit.end - edit.begin, " ");
   }
   return false;
 }
@@ -1540,43 +1545,31 @@ void restoreStorageIntegritySQL(
   // carries this many alias column lists or WITH OFFSET modifiers.
   constexpr size_t kMaxRestores = 64;
   bool failed = compatibility.restores.size() > kMaxRestores;
-  // Anchors and boundaries are located on token edges of the rewritten
-  // statement, never by a bare substring search: the statement carries the
-  // client's string literals and quoted names, and a match inside one would
-  // put the restored text inside caller data (F-ea0672bd05).
-  // spliceAtTokenBoundary then proves the restored text lexes as intended.
-  std::set<size_t> token_begins;
-  std::set<size_t> token_ends;
-  auto index_tokens = [&]() {
-    token_begins.clear();
-    token_ends.clear();
-    bool error = false;
-    for (const auto &token : tokenizeSQL(sql, &error)) {
-      token_begins.insert(token.begin);
-      token_ends.insert(token.end);
-    }
-    return !error;
-  };
+  // Every position is located on the tokens of the rewritten statement, never
+  // by a bare substring search: the statement carries the client's string
+  // literals and quoted names, and a match inside one would put the restored
+  // text inside caller data (F-ea0672bd05). A restore goes back right after
+  // the table it was stripped from: its rewritten name, on token edges, then
+  // `AS <alias>`. spliceAtTokenBoundary then proves the result lexes as
+  // intended. Anything else fails closed.
+  // Clause words that end a table expression at its own bracket depth.
+  static const std::set<std::string> table_expression_ends = {"ON", "USING", "JOIN", "INNER", "LEFT",
+    "RIGHT", "FULL", "CROSS", "ANY", "ALL", "ASOF", "SEMI", "ANTI", "GLOBAL", "ARRAY", "PASTE", "LOCAL",
+    "NATURAL", "OUTER", "WHERE", "PREWHERE", "GROUP", "ORDER", "HAVING", "LIMIT", "SETTINGS", "UNION",
+    "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "FORMAT", "INTO", "FETCH", "WITH"};
   for (auto it = compatibility.restores.rbegin(); !failed && it != compatibility.restores.rend(); ++it) {
     const auto &restore = *it;
-    if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
-      bool error = false;
-      const auto tokens = tokenizeSQL(sql, &error);
-      std::optional<size_t> pos;
-      for (size_t j = 0; !error && j + 1 < tokens.size(); ++j) {
-        if (tokens[j].kind == SQLToken::Kind::Word && tokens[j].upper == "AS" &&
-            identifierToken(tokens[j + 1]) && tokens[j + 1].text == restore.alias)
-          pos = tokens[j + 1].end;
-      }
-      if (error || !pos || !spliceAtTokenBoundary(sql, *pos, restore.suffix)) {
-        failed = true;
-        break;
-      }
-      continue;
-    }
-    if (!index_tokens()) {
+    bool error = false;
+    const auto tokens = tokenizeSQL(sql, &error);
+    if (error || tokens.empty()) {
       failed = true;
       break;
+    }
+    std::map<size_t, size_t> token_at_begin;  // byte offset -> token index
+    std::map<size_t, size_t> token_at_end;
+    for (size_t k = 0; k < tokens.size(); ++k) {
+      token_at_begin[tokens[k].begin] = k;
+      token_at_end[tokens[k].end] = k;
     }
 
     const std::string key =
@@ -1591,53 +1584,62 @@ void restoreStorageIntegritySQL(
     candidates.push_back(formatMappedTarget(key));
     candidates.push_back(key);
     candidates.push_back(quotePhysical(key));
-    size_t anchor = std::string::npos;
-    size_t anchor_length = 0;
+    // Token ranges [first, last] spelling the table, latest first.
+    std::vector<std::pair<size_t, size_t>> anchors;
     for (const auto &candidate : candidates) {
       if (candidate.empty()) continue;
-      // The last occurrence that starts and ends on token edges.
-      for (size_t from = sql.size();;) {
-        const size_t pos = sql.rfind(candidate, from);
+      for (size_t from = 0; from + candidate.size() <= sql.size();) {
+        const size_t pos = sql.find(candidate, from);
         if (pos == std::string::npos) break;
-        if (token_begins.count(pos) && token_ends.count(pos + candidate.size())) {
-          if (anchor == std::string::npos || pos > anchor) {
-            anchor = pos;
-            anchor_length = candidate.size();
-          }
-          break;
-        }
-        if (pos == 0) break;
-        from = pos - 1;
-      }
-    }
-    if (anchor == std::string::npos) {
-      failed = true;
-      break;
-    }
-    size_t insert = sql.size();
-    const std::vector<std::string> boundaries = {" ON ",
-      " JOIN ",
-      ", ",
-      " WHERE ",
-      " PREWHERE ",
-      " GROUP ",
-      " ORDER ",
-      " HAVING ",
-      " LIMIT ",
-      " SETTINGS "};
-    for (const auto &boundary : boundaries) {
-      // A boundary is a token (`,`) or a space before one (` ON `, …).
-      for (size_t from = anchor + anchor_length;;) {
-        const size_t pos = sql.find(boundary, from);
-        if (pos == std::string::npos) break;
-        if (token_begins.count(boundary.front() == ' ' ? pos + 1 : pos)) {
-          insert = std::min(insert, pos);
-          break;
-        }
+        const auto first = token_at_begin.find(pos);
+        const auto last = token_at_end.find(pos + candidate.size());
+        if (first != token_at_begin.end() && last != token_at_end.end())
+          anchors.emplace_back(first->second, last->second);
         from = pos + 1;
       }
     }
-    if (!spliceAtTokenBoundary(sql, insert, restore.suffix)) {
+    std::sort(anchors.begin(), anchors.end(), [](const auto &left, const auto &right) {
+      return left.first > right.first;
+    });
+    anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
+
+    std::optional<size_t> insert;
+    for (const auto &[first, last] : anchors) {
+      // In a table position: right after FROM, JOIN or a FROM-list comma.
+      if (first == 0) continue;
+      const SQLToken &before = tokens[first - 1];
+      if (!symbolIs(before, ",") &&
+          !(before.kind == SQLToken::Kind::Word && (before.upper == "FROM" || before.upper == "JOIN")))
+        continue;
+      size_t next = last + 1;
+      const bool has_alias = next + 1 < tokens.size() && tokens[next].kind == SQLToken::Kind::Word &&
+                             tokens[next].upper == "AS" && identifierToken(tokens[next + 1]);
+      if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
+        // `<table> AS <alias>` not already followed by a column list.
+        if (!has_alias || tokens[next + 1].text != restore.alias) continue;
+        if (next + 2 < tokens.size() && symbolIs(tokens[next + 2], "(")) continue;
+        insert = tokens[next + 1].end;
+        break;
+      }
+      // WITH OFFSET: after the table expression's own modifiers (alias,
+      // FINAL, SAMPLE …), before the first clause word or `,` at its depth or
+      // the bracket that closes it. A table already carrying one is taken.
+      const int depth = tokens[first].depth;
+      if (has_alias) next += 2;
+      size_t k = next;
+      for (; k < tokens.size(); ++k) {
+        if (tokens[k].depth < depth) break;
+        if (tokens[k].depth > depth) continue;
+        if (symbolIs(tokens[k], ",") || symbolIs(tokens[k], ")")) break;
+        if (tokens[k].kind == SQLToken::Kind::Word && table_expression_ends.count(tokens[k].upper)) break;
+      }
+      if (k < tokens.size() && tokens[k].kind == SQLToken::Kind::Word && tokens[k].upper == "WITH" &&
+          k + 1 < tokens.size() && tokens[k + 1].upper == "OFFSET")
+        continue;
+      insert = tokens[k - 1].end;
+      break;
+    }
+    if (!insert || !spliceAtTokenBoundary(sql, *insert, restore.suffix)) {
       failed = true;
       break;
     }
