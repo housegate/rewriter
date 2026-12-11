@@ -78,18 +78,12 @@ bool surfaceActive(const TableRewriteSelection &sel) {
 }
 
 // Visits every child of `node`, and the AST-valued fields ClickHouse keeps
-// outside `children` (the SHOW trailing clauses).
+// outside `children` (the SHOW trailing clauses) that are not adopted yet.
+// A registered tree holds them as children (registerFieldOnlyChildren), so
+// each is visited once.
 void forEachChild(const DB::IAST &node, const std::function<void(const DB::ASTPtr &)> &visit) {
   for (const auto &child : node.children) visit(child);
-  if (const auto *show = node.as<DB::ASTShowTablesQuery>()) {
-    if (show->where_expression) visit(show->where_expression);
-    if (show->limit_length) visit(show->limit_length);
-  } else if (const auto *columns = node.as<DB::ASTShowColumnsQuery>()) {
-    if (columns->where_expression) visit(columns->where_expression);
-    if (columns->limit_length) visit(columns->limit_length);
-  } else if (const auto *indexes = node.as<DB::ASTShowIndexesQuery>()) {
-    if (indexes->where_expression) visit(indexes->where_expression);
-  }
+  forEachFieldOnlyMember(node, [&visit](const DB::ASTPtr &field) { visit(field); });
 }
 
 // An alias written as a query parameter (`AS {name:Identifier}`). ClickHouse's

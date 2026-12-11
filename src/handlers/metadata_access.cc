@@ -43,18 +43,38 @@ std::string lowerAscii(std::string value) {
   return value;
 }
 
+// Removes the quoting a name inside a string argument may carry, so the
+// comparisons below err toward closed: backticks, double quotes, Unicode
+// “…” quotes and whitespace. A name read by a table function can be parsed as
+// a quoted identifier ('"system"."query_log"'); stripping only backticks let
+// that spelling through (security audit 2026-12-11 F-44aeb781be).
+std::string unquoteName(std::string name) {
+  static const std::string kLeftQuote = "\xE2\x80\x9C";
+  static const std::string kRightQuote = "\xE2\x80\x9D";
+  for (const auto &quote : {kLeftQuote, kRightQuote}) {
+    for (size_t pos; (pos = name.find(quote)) != std::string::npos;) name.erase(pos, quote.size());
+  }
+  name.erase(std::remove_if(name.begin(), name.end(), [](unsigned char c) {
+    return c == '`' || c == '"' || std::isspace(c);
+  }), name.end());
+  return name;
+}
+
 // Case-insensitive on purpose: ClickHouse database names are case-sensitive,
 // so `SYSTEM` is not the metadata database, but refusing it errs toward
-// closed and matches what upstream sql-rewriter answered this caller.
+// closed and matches what upstream sql-rewriter answered this caller. A name
+// holding a backslash may be an escaped spelling of one (`\x73ystem`), so it
+// is refused as well.
 bool isProtectedDatabase(std::string database) {
-  database.erase(std::remove(database.begin(), database.end(), '`'), database.end());
+  database = unquoteName(std::move(database));
+  if (database.find('\\') != std::string::npos) return true;
   const std::string lower = lowerAscii(database);
   return lower == "system" || lower == "information_schema";
 }
 
 // "db.table" with exactly one dot and both parts non-empty.
 std::optional<std::pair<std::string, std::string>> splitQualified(std::string name) {
-  name.erase(std::remove(name.begin(), name.end(), '`'), name.end());
+  name = unquoteName(std::move(name));
   const auto dot = name.find('.');
   if (dot == std::string::npos || dot == 0 || dot + 1 >= name.size()
       || name.find('.', dot + 1) != std::string::npos)
@@ -146,8 +166,11 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
   // into a (database, table) read; the arities rewriter-go's namespace decoder
   // models (engine.decodeNamespaceFunctionRefDetail).
   if (name == "mysql" || name == "postgresql") return count < 3 || databaseArgumentMayBeProtected(fn, 1);
-  if (name == "mongodb") return count >= 6 && databaseArgumentMayBeProtected(fn, 1);
-  if (name == "jdbc" || name == "odbc") return count == 3 && databaseArgumentMayBeProtected(fn, 1);
+  // Any other arity (a URI / DSN form, a query argument such as
+  // jdbc('dsn', 'SELECT … FROM system.query_log')) cannot show which database
+  // it reads: refused (F-44aeb781be).
+  if (name == "mongodb") return count < 6 || databaseArgumentMayBeProtected(fn, 1);
+  if (name == "jdbc" || name == "odbc") return count != 3 || databaseArgumentMayBeProtected(fn, 1);
   return false;
 }
 
@@ -248,7 +271,9 @@ bool anyNodeReadsMetadata(const DB::IAST &node) {
 bool readsMetadata(const DB::ASTPtr &ast, const std::string &sql) {
   if (!ast) return false;
   if (anyNodeReadsMetadata(*ast)) return true;
-  return firstDeploymentIdentityCall(sql).has_value() || firstBareDeploymentIdentityName(ast).has_value();
+  // The `_database` virtual column names the physical database (F-44aeb781be).
+  return firstDeploymentIdentityCall(sql).has_value() || firstBareDeploymentIdentityName(ast).has_value()
+    || firstDeploymentIdentityColumn(ast).has_value();
 }
 
 } // namespace rewriter_handlers

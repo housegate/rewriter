@@ -22,11 +22,15 @@ constexpr std::string_view kMetadataAccessDisabledMessage = "metadata access is 
 // Whether a statement reads ClickHouse metadata, as
 // RewriteSQLRequest.refuse_metadata_access documents: a reference to the
 // `system` / `information_schema` database (case-insensitive) in a table,
-// target, USE, SHOW COLUMNS / INDEX or IN-operand position; every SHOW form
-// backed by a system table or access storage; a table function or table
-// engine that can reach those databases (loopback connectors included); a
-// string lookup naming them; a call or bare name revealing the deployment
-// (version() and the dynamic-mode identity list).
+// target, USE, SHOW COLUMNS / INDEX or IN-operand position (a name inside a
+// string argument is compared with its backtick, double or Unicode quotes
+// and whitespace removed, and one holding a backslash is refused); every
+// SHOW form backed by a system table or access storage; a table function or
+// table engine that can reach those databases (loopback connectors included,
+// a connector arity that does not name the database refused); a string
+// lookup naming them; a call or bare name revealing the deployment
+// (version() and the dynamic-mode identity list) and the `_database` virtual
+// column.
 //
 // `ast` is a parsed tree with its field-only members registered
 // (registerFieldOnlyChildren), so walking `children` reaches every subtree;
