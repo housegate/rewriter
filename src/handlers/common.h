@@ -13,6 +13,9 @@
 #include <Core/Defines.h>
 #include <Parsers/ASTAlterQuery.h>
 #include <Parsers/ASTColumnsTransformers.h>
+#include <Parsers/ASTShowColumnsQuery.h>
+#include <Parsers/ASTShowIndexesQuery.h>
+#include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTTTLElement.h>
 #include <Parsers/ASTWindowDefinition.h>
 #include <Parsers/IAST.h>
@@ -59,7 +62,15 @@ inline std::string formatAst(const DB::ASTPtr &ast) {
 //  - ASTWindowListElement::definition (a WINDOW clause; clone() adds it);
 //  - ASTColumnsApplyTransformer::lambda / parameters (`APPLY(x -> …)`);
 //  - ASTTTLElement::group_by_key / group_by_assignments (TTL `GROUP BY … SET
-//    …`) and recompression_codec (`RECOMPRESS CODEC(…)`).
+//    …`) and recompression_codec (`RECOMPRESS CODEC(…)`);
+//  - ASTShowTablesQuery / ASTShowColumnsQuery::where_expression and
+//    limit_length, ASTShowIndexesQuery::where_expression (the SHOW trailing
+//    clauses). Left out, checkPolicyAstDepth never bounded them, so a deep
+//    `SHOW TABLES WHERE 1+1+…` overflowed the stack of the recursive walks
+//    that follow, and the children-only walkers (bare deployment identity,
+//    metadata access) never read them (security audit 2026-12-11
+//    F-60f39cd4d0). Their clone() shares these members with the original,
+//    as it did before they were adopted.
 // ClickHouse 26.8 keeps ASTAlterCommand::refresh (`ALTER … MODIFY REFRESH …
 // DEPENDS ON …`, adopted here up to 26.3) in `children`, and its clone()
 // deep-copies it.
@@ -85,6 +96,14 @@ inline void forEachFieldOnlyMember(const DB::IAST &node, F &&f) {
     for (const auto &key : ttl->group_by_key) visit(key);
     for (const auto &assignment : ttl->group_by_assignments) visit(assignment);
     visit(ttl->recompression_codec);
+  } else if (const auto *show_tables = node.as<DB::ASTShowTablesQuery>()) {
+    visit(show_tables->where_expression);
+    visit(show_tables->limit_length);
+  } else if (const auto *show_columns = node.as<DB::ASTShowColumnsQuery>()) {
+    visit(show_columns->where_expression);
+    visit(show_columns->limit_length);
+  } else if (const auto *show_indexes = node.as<DB::ASTShowIndexesQuery>()) {
+    visit(show_indexes->where_expression);
   }
 }
 

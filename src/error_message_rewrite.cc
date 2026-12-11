@@ -31,6 +31,13 @@ bool WorkBudget::charge(uint64_t units) {
 
 namespace {
 
+// Charges `bytes` about to be appended to `out` and checks the output cap.
+// False means the caller must stop and fail closed (nullopt).
+inline bool chargeOutput(const std::string &out, size_t bytes, WorkBudget &budget) {
+  if (bytes > kMaxRewrittenErrorBytes || out.size() > kMaxRewrittenErrorBytes - bytes) return false;
+  return budget.charge(bytes);
+}
+
 inline char lowerAscii(char c) {
   return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
@@ -154,6 +161,8 @@ public:
           if (budget_.exhausted()) return std::nullopt;
           continue;
         }
+        if (!chargeOutput(out, (s - cur) + (keep_boundary ? 1 : 0) + replacement.size(), budget_))
+          return std::nullopt;
         out.append(err_.substr(cur, s - cur));
         if (keep_boundary) out.push_back(err_[s]);
         out.append(replacement);
@@ -163,6 +172,7 @@ public:
       }
       if (budget_.exhausted()) return std::nullopt;
     }
+    if (!chargeOutput(out, n - cur, budget_)) return std::nullopt;
     out.append(err_.substr(cur));
     return out;
   }
@@ -424,14 +434,21 @@ std::optional<std::string> replaceSqlBlock(
   std::string out;
   out.reserve(err.size());
   size_t last = 0;
-  forEachOccurrence(text, pattern, [&](size_t start, bool &) {
+  bool over = false;
+  forEachOccurrence(text, pattern, [&](size_t start, bool &stop) {
     const size_t begin = starts[start];
     const size_t end = starts[start + pattern.size()];
+    if (!chargeOutput(out, (begin - last) + replacement.size(), budget)) {
+      over = true;
+      stop = true;
+      return true;
+    }
     out.append(err.substr(last, begin - last));
     out.append(replacement);
     last = end;
     return true;
   });
+  if (over || !chargeOutput(out, err.size() - last, budget)) return std::nullopt;
   out.append(err.substr(last));
   return out;
 }
