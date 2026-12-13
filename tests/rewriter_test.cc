@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -10417,21 +10418,29 @@ TEST(TableRefDecoding, StorageIntegrityScanDecodesLikeClickHouse) {
 // top-level SQL (UNION ALL SELECT … FROM system.query_log) to a Success.
 TEST(StorageIntegrityShimSplice, OnlyPlainNameListsAreStrippedAndPutBack) {
   // Not a plain column-name list: left for the parser, never spliced back.
-  for (const std::string sql : {
-         "SELECT * FROM db1.o AS a(x, ' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'",
-         "SELECT * FROM db1.o AS a(' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'",
-         "SELECT * FROM db1.o a(x, 1) WHERE s = ' a'",
-         "SELECT * FROM db1.o AS a(x /* ' */) WHERE s = ' AS a'",
-         "SELECT * FROM db1.o AS a(x -- '\n) WHERE s = ' AS a'",
-         "SELECT * FROM db1.o AS a(x, (y)) WHERE 1",
-         "SELECT * FROM db1.o AS a(x,) WHERE 1",
-         "SELECT * FROM db1.o AS a(select) WHERE 1",
-         "SELECT * FROM db1.o WITH /* ' */ OFFSET off WHERE 1",
-         "SELECT * FROM db1.o WITH OFFSET AS union WHERE 1",
+  // The parser either refuses it or reads it itself, and then the output is
+  // the formatter's own spelling of the statement, the client's string
+  // literal intact (nullopt: must be refused).
+  for (const auto &[sql, expected] : std::vector<std::pair<std::string, std::optional<std::string>>>{
+         {"SELECT * FROM db1.o AS a(x, ' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'", std::nullopt},
+         {"SELECT * FROM db1.o AS a(' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'", std::nullopt},
+         {"SELECT * FROM db1.o a(x, 1) WHERE s = ' a'", std::nullopt},
+         {"SELECT * FROM db1.o AS a(x /* ' */) WHERE s = ' AS a'", "SELECT * FROM phys.`db1.o` AS a(x) WHERE s = ' AS a'"},
+         {"SELECT * FROM db1.o AS a(x -- '\n) WHERE s = ' AS a'", "SELECT * FROM phys.`db1.o` AS a(x) WHERE s = ' AS a'"},
+         {"SELECT * FROM db1.o AS a(x, (y)) WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o AS a(x,) WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o AS a(select) WHERE 1", "SELECT * FROM phys.`db1.o` AS a(`select`) WHERE 1"},
+         {"SELECT * FROM db1.o WITH /* ' */ OFFSET off WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o WITH OFFSET AS union WHERE 1", std::nullopt},
        }) {
     SCOPED_TRACE(sql);
     const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
-    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+    if (expected) {
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+      EXPECT_EQ(resp.sql_after_rewrite(), *expected);
+    } else {
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+    }
   }
 }
 

@@ -1606,7 +1606,10 @@ void restoreStorageIntegritySQL(
       std::map<int, bool> in_from;
       for (size_t k = 0; k < tokens.size(); ++k) {
         const auto &token = tokens[k];
-        if (token.kind == SQLToken::Kind::Word) {
+        // A word right after AS is an alias, not a clause: the formatter
+        // writes a keyword-spelled alias (`AS settings`, `AS group`) bare.
+        const bool alias_word = k > 0 && tokens[k - 1].kind == SQLToken::Kind::Word && tokens[k - 1].upper == "AS";
+        if (token.kind == SQLToken::Kind::Word && !alias_word) {
           if (token.upper == "FROM") in_from[token.depth] = true;
           else if (from_list_ends.count(token.upper)) in_from[token.depth] = false;
         }
