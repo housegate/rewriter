@@ -1602,36 +1602,57 @@ void restoreStorageIntegritySQL(
       candidates.push_back(key);
       candidates.push_back(quotePhysical(key));
     }
-    // Which commas separate FROM-list items (a comma elsewhere, in a select
-    // list or a function call, does not precede a table).
-    std::vector<bool> from_comma(tokens.size(), false);
+    // Which tokens a table may directly follow: a clause FROM, a table JOIN
+    // and a FROM-list comma. Nothing else does: not a select-list or
+    // function-argument comma, not an ARRAY JOIN expression list, not the
+    // FROM of `IS [NOT] DISTINCT FROM` or `WITH FILL FROM`.
+    std::vector<bool> table_starter(tokens.size(), false);
     {
       static const std::set<std::string> from_list_ends = {"WHERE", "PREWHERE", "GROUP", "HAVING", "WINDOW",
         "QUALIFY", "ORDER", "LIMIT", "SETTINGS", "UNION", "INTERSECT", "EXCEPT", "SELECT", "FORMAT"};
+      // Nesting over every bracket kind: the lexer's depth counts only
+      // round brackets, and an array or map literal holds commas too.
+      int depth = 0;
       std::map<int, bool> in_from;
       // A word right after the keyword AS is an alias, not a clause: the
       // formatter writes a keyword-spelled alias (`AS settings`, `AS group`,
       // even `AS as`) bare. Stateful, so the alias `as` is not itself read
-      // as the keyword.
+      // as the keyword. FROM and SELECT are never one (the formatter quotes
+      // them), so `AS FROM` / `AS SELECT` stay clauses.
       bool after_as = false;
-      // An ARRAY JOIN expression list is not a FROM list; a later JOIN
-      // starts one again.
+      // An ARRAY JOIN expression list is not a FROM list, and its JOIN
+      // starts no table; a later JOIN starts one again.
       bool after_array = false;
       for (size_t k = 0; k < tokens.size(); ++k) {
         const auto &token = tokens[k];
-        const bool alias_word = after_as && token.kind == SQLToken::Kind::Word;
-        after_as = !alias_word && token.kind == SQLToken::Kind::Word && token.upper == "AS";
-        if (token.kind == SQLToken::Kind::Word && !alias_word) {
-          if (token.upper == "FROM") in_from[token.depth] = true;
-          else if (token.upper == "ARRAY") in_from[token.depth] = false;
-          else if (token.upper == "JOIN" && !after_array) in_from[token.depth] = true;
-          else if (from_list_ends.count(token.upper)) in_from[token.depth] = false;
+        if (token.kind == SQLToken::Kind::Symbol &&
+            (token.text == ")" || token.text == "]" || token.text == "}")) {
+          in_from.erase(depth);
+          depth = std::max(0, depth - 1);
+        }
+        const bool word = token.kind == SQLToken::Kind::Word;
+        const bool alias_word = after_as && word && token.upper != "FROM" && token.upper != "SELECT";
+        after_as = !alias_word && word && token.upper == "AS";
+        if (word && !alias_word) {
+          const std::string previous = k > 0 && tokens[k - 1].kind == SQLToken::Kind::Word ? tokens[k - 1].upper
+                                                                                             : std::string();
+          if (token.upper == "FROM" && previous != "DISTINCT" && previous != "FILL") {
+            in_from[depth] = true;
+            table_starter[k] = true;
+          } else if (token.upper == "JOIN" && !after_array) {
+            in_from[depth] = true;
+            table_starter[k] = true;
+          } else if (token.upper == "ARRAY" || from_list_ends.count(token.upper)) {
+            in_from[depth] = false;
+          }
           after_array = token.upper == "ARRAY";
-        } else if (token.kind != SQLToken::Kind::Word) {
+        } else if (!word) {
           after_array = false;
         }
-        if (symbolIs(token, ",") && in_from[token.depth]) from_comma[k] = true;
-        if (symbolIs(token, ")")) in_from.erase(token.depth + 1);
+        if (symbolIs(token, ",") && in_from[depth]) table_starter[k] = true;
+        if (token.kind == SQLToken::Kind::Symbol &&
+            (token.text == "(" || token.text == "[" || token.text == "{"))
+          ++depth;
       }
     }
     // Token ranges [first, last] spelling the table, latest first.
@@ -1655,12 +1676,9 @@ void restoreStorageIntegritySQL(
 
     std::optional<size_t> insert;
     for (const auto &[first, last] : anchors) {
-      // In a table position: right after FROM, JOIN or a FROM-list comma.
-      if (first == 0) continue;
-      const SQLToken &before = tokens[first - 1];
-      if (!(symbolIs(before, ",") && from_comma[first - 1]) &&
-          !(before.kind == SQLToken::Kind::Word && (before.upper == "FROM" || before.upper == "JOIN")))
-        continue;
+      // In a table position: right after a clause FROM, a table JOIN or a
+      // FROM-list comma.
+      if (first == 0 || !table_starter[first - 1]) continue;
       size_t next = last + 1;
       // A name followed by `.` or `(` is a qualifier or a call, not the table.
       if (next < tokens.size() && (symbolIs(tokens[next], ".") || symbolIs(tokens[next], "("))) continue;

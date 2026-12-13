@@ -10529,6 +10529,21 @@ TEST(StorageIntegrityShimSplice, KeywordAliasesAndArrayJoinKeepRestoresInPlace) 
           "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
          {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) ARRAY JOIN x AS `where`, cte AS a",
           "FROM cte AS a(c1)", "(c1)"},
+         // The JOIN of ARRAY JOIN starts no table either.
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) ARRAY JOIN cte AS a, x",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) LEFT ARRAY JOIN cte AS a, x",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off ARRAY JOIN cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         // Nor the FROM of IS DISTINCT FROM.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off WHERE 1 IS DISTINCT FROM cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY 1 IS DISTINCT FROM 2, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         // Nor a comma inside an array literal.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) INNER JOIN db1.p ON [1, 2] = [1, cte AS a]",
+          "FROM cte AS a(c1)", "(c1)"},
        }) {
     SCOPED_TRACE(sql);
     const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
