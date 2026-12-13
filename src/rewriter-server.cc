@@ -298,21 +298,13 @@ void RewriterServiceImpl::doRewrite(
 
   // The Go contract accepts a small set of SELECT/ATTACH forms that the
   // pinned ClickHouse parser predates. Token-aware preparation rejects SI
-  // wrappers before parsing and temporarily removes ordinary wrappers. The
-  // guard restores those ordinary semantics on every successful exit path.
+  // wrappers before parsing; it never edits the statement.
   rewriter_handlers::StorageIntegritySQLCompatibility si_compatibility;
   si_compatibility.original_sql = original_query;
   si_compatibility.parse_sql = original_query;
   if (si_active && rewriter_handlers::prepareStorageIntegritySQL(
         original_query, *si_selection.dynamic_args, response,
         &si_compatibility)) return;
-  struct StorageIntegrityRestoreGuard {
-    RewriteSQLResponse *response;
-    const rewriter_handlers::StorageIntegritySQLCompatibility *compatibility;
-    ~StorageIntegrityRestoreGuard() {
-      rewriter_handlers::restoreStorageIntegritySQL(response, *compatibility);
-    }
-  } _si_restore{response, &si_compatibility};
   DB::ASTPtr parsed_ast;
   // The annotator reads the statement as the client wrote it (rewriter-go
   // annotates its original parse): handlers rewrite names in place, and a
