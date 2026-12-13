@@ -167,9 +167,11 @@ bool hasUnsupportedStorageIntegrityWrapper(
   const rewriter::RewriteTableDynamicArgs &args) {
   if (!ast) return false;
   if (const auto *table_expression = ast->as<DB::ASTTableExpression>()) {
+    // column_aliases: the pinned parser reads `AS a(c1, …)` itself, so a
+    // list the SI compatibility shim did not strip reaches the AST here.
     if (tableExpressionTouchesStorageIntegrity(*table_expression, args)
         && (table_expression->final || table_expression->sample_size
-            || table_expression->sample_offset)) return true;
+            || table_expression->sample_offset || table_expression->column_aliases)) return true;
   }
   if (const auto *select = ast->as<DB::ASTSelectQuery>()) {
     if (select->prewhere()) {
@@ -205,7 +207,8 @@ bool hasUnsupportedSystemTenantWrapper(const DB::ASTPtr &ast) {
   if (!ast) return false;
   if (const auto *table_expression = ast->as<DB::ASTTableExpression>()) {
     if (tableExpressionIsSystemTenantTable(*table_expression)
-        && (table_expression->final || table_expression->sample_size || table_expression->sample_offset))
+        && (table_expression->final || table_expression->sample_size || table_expression->sample_offset
+            || table_expression->column_aliases))
       return true;
   }
   if (const auto *select = ast->as<DB::ASTSelectQuery>(); select && select->aliases()) {
@@ -220,8 +223,15 @@ bool hasUnsupportedSystemTenantWrapper(const DB::ASTPtr &ast) {
 // T7 `statement is not supported` for hasUnsupportedSystemTenantWrapper, in
 // dynamic mode and both SI states, before the rewrite walk.
 bool rejectSystemTenantWrappers(const DB::ASTPtr &ast, const TableRewriteSelection &selection,
+                                const std::vector<ParsedCTEASTMap> &cte_maps,
                                 rewriter::RewriteSQLResponse *response) {
-  if (selection.mode != TableRewriteMode::Dynamic || !hasUnsupportedSystemTenantWrapper(ast)) return false;
+  if (selection.mode != TableRewriteMode::Dynamic) return false;
+  // Caller-supplied CTE bodies are rewritten with the query, so they are
+  // judged with it.
+  bool unsupported = hasUnsupportedSystemTenantWrapper(ast);
+  for (const auto &cte_map : cte_maps)
+    for (const auto &[alias, body] : cte_map) unsupported = unsupported || hasUnsupportedSystemTenantWrapper(body);
+  if (!unsupported) return false;
   response->clear_table_rewrites();
   response->set_code(rewriter::RewriteCode::UnsupportedStatement);
   response->set_message(std::string(kUnsupportedStatementMessage));
@@ -1347,7 +1357,11 @@ void handleSelectQuery(DB::ASTPtr ast,
     // policy.
     if (storageIntegritySurfaceActive(args)
         && (rejectDisallowedCarriers(ast, response) || rejectQuerySettings(ast, response, &request->sql()))) return;
-    if (hasUnsupportedStorageIntegrityWrapper(ast, args)) {
+    bool unsupported_wrapper = hasUnsupportedStorageIntegrityWrapper(ast, args);
+    for (const auto &cte_map : preparsed_cte_ast_maps)
+      for (const auto &[alias, body] : cte_map)
+        unsupported_wrapper = unsupported_wrapper || hasUnsupportedStorageIntegrityWrapper(body, args);
+    if (unsupported_wrapper) {
       response->set_code(rewriter::RewriteCode::RewriteError);
       response->set_message(std::string(kStorageIntegrityWrapperMessage));
       return;
@@ -1363,7 +1377,7 @@ void handleSelectQuery(DB::ASTPtr ast,
 
   // A tenant-filtered system table read with FINAL / SAMPLE / an alias
   // column list (rewriter-go rewriteSelectCore, before the walker).
-  if (rejectSystemTenantWrappers(ast, selection, response)) return;
+  if (rejectSystemTenantWrappers(ast, selection, preparsed_cte_ast_maps, response)) return;
   // T6 after the SI checks (rewriter-go rewriteSelectCore order), before the
   // table rewrite.
   if (!rewriteHasColumnInTable(ast, selection, response)) return;
@@ -1536,7 +1550,11 @@ void rewriteEmbeddedBody(
       response->set_message(storageIntegrityReferenceRejectMessage(key));
       return;
     }
-    if (hasUnsupportedStorageIntegrityWrapper(body, args)) {
+    bool unsupported_wrapper = hasUnsupportedStorageIntegrityWrapper(body, args);
+    for (const auto &cte_map : preparsed_cte_ast_maps)
+      for (const auto &[alias, cte_body] : cte_map)
+        unsupported_wrapper = unsupported_wrapper || hasUnsupportedStorageIntegrityWrapper(cte_body, args);
+    if (unsupported_wrapper) {
       response->set_code(rewriter::RewriteCode::UnsupportedStatement);
       response->set_message(std::string(kStorageIntegrityWrapperMessage));
       return;
@@ -1557,7 +1575,7 @@ void rewriteEmbeddedBody(
 
   const auto body_code = kind == EmbeddedBodyKind::View ? rewriter::RewriteCode::InvalidRewriteRequest
                                                         : rewriter::RewriteCode::UnsupportedStatement;
-  if (rejectSystemTenantWrappers(body, selection, response)) return;
+  if (rejectSystemTenantWrappers(body, selection, preparsed_cte_ast_maps, response)) return;
   if (!rewriteHasColumnInTable(body, selection, response, body_code)) return;
   // The write statement's own targets were resolved first; this refusal is
   // the statement's final answer, so it drops their table_rewrites too.

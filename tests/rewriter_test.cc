@@ -10510,6 +10510,67 @@ TEST(StorageIntegrityShimSplice, RestoresStayOnTheirOwnTable) {
   }
 }
 
+// Review of the F-ea0672bd05 fix, after the first build-host run: the
+// formatter writes a keyword-spelled alias bare (`AS settings`, `AS as`), and
+// an ARRAY JOIN list is not a FROM list. Neither may move a restore off its
+// own table, nor refuse a statement whose restore has a place.
+TEST(StorageIntegrityShimSplice, KeywordAliasesAndArrayJoinKeepRestoresInPlace) {
+  // Refusing is fail-closed; a Success carries the restored text exactly
+  // once, right after its own table.
+  const auto count = [](const std::string &text, const std::string &part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+    return n;
+  };
+  for (const auto &[sql, kept, restored] : std::vector<std::tuple<std::string, std::string, std::string>>{
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1), db1.p AS `as` GROUP BY 1, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off, db1.p AS `as` ORDER BY 1, cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) ARRAY JOIN x AS `where`, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    if (resp.code() != rewriter::RewriteCode::Success) continue;
+    EXPECT_NE(resp.sql_after_rewrite().find(kept), std::string::npos) << resp.sql_after_rewrite();
+    EXPECT_EQ(count(resp.sql_after_rewrite(), restored), 1u) << resp.sql_after_rewrite();
+  }
+  // A select-list alias `as` before FROM does not hide the FROM list.
+  const auto ok = RunTableRefContext("SELECT 1 AS `as` FROM db1.o, db1.p AS x(c1, c2)", /*si=*/true, "db1", "phys");
+  EXPECT_EQ(ok.code(), rewriter::RewriteCode::Success) << ok.message();
+  EXPECT_NE(ok.sql_after_rewrite().find("AS x(c1, c2)"), std::string::npos) << ok.sql_after_rewrite();
+}
+
+// The pinned parser reads an alias column list itself, so a list the shim
+// leaves in place (one it does not see as bound to a table, or one that is
+// not a plain name list) reaches the AST. The wrapper checks read the
+// table expression's column_aliases, like FINAL and SAMPLE.
+TEST(StorageIntegrityShimSplice, ParsedAliasColumnListsAreWrappersToo) {
+  for (const std::string sql : {
+         "SELECT * FROM db1.o AS settings, db1.t AS a(select)",
+         "SELECT * FROM db1.o AS settings, db1.t AS a(c1, c2)",
+         "SELECT * FROM (db1.t AS a(c1) CROSS JOIN db1.o)",
+         "SELECT * FROM db1.t AS a(x /* ' */)",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql, /*si=*/true);
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+  }
+  // A tenant-filtered system table keeps refusing every alias column list
+  // with T7, in both SI states.
+  for (const bool si : {false, true}) {
+    for (const std::string sql : {"SELECT * FROM system.tables AS a(select) WHERE 1",
+                                  "SELECT * FROM system.tables AS a(x /* ' */) WHERE 1",
+                                  "SELECT * FROM system.tables AS a(c1, c2)"}) {
+      SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRef(sql, si);
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::UnsupportedStatement) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.message(), rewriter_handlers::kUnsupportedStatementMessage);
+    }
+  }
+}
+
 TEST(StorageIntegrityShimSplice, RestoreAnchorsOnTokensNotOnCallerLiterals) {
   // The anchor text also appears inside a later string literal: the list goes
   // back after the real alias, and the literal is untouched.

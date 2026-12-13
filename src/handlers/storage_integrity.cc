@@ -1,5 +1,6 @@
 // src/handlers/storage_integrity.cc — housegate Spec G policy helpers.
 #include "handlers/storage_integrity.h"
+#include "handlers/system_tables.h"
 
 #include <Parsers/ASTBackupQuery.h>
 #include <Parsers/ASTColumnsTransformers.h>
@@ -1505,6 +1506,10 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     if (targetTouchesStorageIntegrity(*target, args)) {
       return reject_select_surface(*target, std::string(kStorageIntegrityWrapperMessage));
     }
+    // A tenant-filtered system table's list is left for the parser, so the
+    // AST check refuses it as an unsupported wrapper (T7) rather than the
+    // restore failing on the derived table that replaces the read.
+    if (systemTenantTable(target->database, target->table)) continue;
     // Only a plain column-name list `(name[, name]...)` is stripped and put
     // back after the policy checks (F-ea0672bd05). Anything else (a string
     // literal, a comment, an expression, a nested bracket, a keyword) stays
@@ -1604,14 +1609,26 @@ void restoreStorageIntegritySQL(
       static const std::set<std::string> from_list_ends = {"WHERE", "PREWHERE", "GROUP", "HAVING", "WINDOW",
         "QUALIFY", "ORDER", "LIMIT", "SETTINGS", "UNION", "INTERSECT", "EXCEPT", "SELECT", "FORMAT"};
       std::map<int, bool> in_from;
+      // A word right after the keyword AS is an alias, not a clause: the
+      // formatter writes a keyword-spelled alias (`AS settings`, `AS group`,
+      // even `AS as`) bare. Stateful, so the alias `as` is not itself read
+      // as the keyword.
+      bool after_as = false;
+      // An ARRAY JOIN expression list is not a FROM list; a later JOIN
+      // starts one again.
+      bool after_array = false;
       for (size_t k = 0; k < tokens.size(); ++k) {
         const auto &token = tokens[k];
-        // A word right after AS is an alias, not a clause: the formatter
-        // writes a keyword-spelled alias (`AS settings`, `AS group`) bare.
-        const bool alias_word = k > 0 && tokens[k - 1].kind == SQLToken::Kind::Word && tokens[k - 1].upper == "AS";
+        const bool alias_word = after_as && token.kind == SQLToken::Kind::Word;
+        after_as = !alias_word && token.kind == SQLToken::Kind::Word && token.upper == "AS";
         if (token.kind == SQLToken::Kind::Word && !alias_word) {
           if (token.upper == "FROM") in_from[token.depth] = true;
+          else if (token.upper == "ARRAY") in_from[token.depth] = false;
+          else if (token.upper == "JOIN" && !after_array) in_from[token.depth] = true;
           else if (from_list_ends.count(token.upper)) in_from[token.depth] = false;
+          after_array = token.upper == "ARRAY";
+        } else if (token.kind != SQLToken::Kind::Word) {
+          after_array = false;
         }
         if (symbolIs(token, ",") && in_from[token.depth]) from_comma[k] = true;
         if (symbolIs(token, ")")) in_from.erase(token.depth + 1);
