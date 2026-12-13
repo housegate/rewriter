@@ -87,9 +87,10 @@ jobs:
           oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
           audience: ${{ secrets.TS_AUDIENCE }}
           tags: tag:rewriter-ci
-          # Linux nodes ignore subnet routes unless asked; keep the runner's
-          # own DNS so the ghcr.io and GitHub endpoints resolve as before.
-          args: --accept-routes --accept-dns=false
+          # The action always passes --accept-routes, which the subnet route
+          # to the build host needs. Keep the runner's own DNS so the ghcr.io
+          # and GitHub endpoints resolve as before.
+          args: --accept-dns=false
           # No actions/cache entry shared across runs for the binary.
           use-cache: 'false'
 
