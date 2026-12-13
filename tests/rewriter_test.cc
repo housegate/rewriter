@@ -10544,6 +10544,20 @@ TEST(StorageIntegrityShimSplice, KeywordAliasesAndArrayJoinKeepRestoresInPlace) 
          // Nor a comma inside an array literal.
          {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) INNER JOIN db1.p ON [1, 2] = [1, cte AS a]",
           "FROM cte AS a(c1)", "(c1)"},
+         // The formatter writes most keyword-spelled names bare (`from`,
+         // `join`, `fill`): no keyword picks among several occurrences.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY 1 AS `from`, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off ORDER BY 1 AS `from`, cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY a.join, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) WHERE EXISTS (SELECT p.`from`, cte AS a FROM db1.p AS p)",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"SELECT 1 FROM db1.o AS a UNION ALL SELECT fill FROM db1.o AS a(c1)",
+          "SELECT fill FROM phys.`db1.o` AS a(c1)", "(c1)"},
+         {"SELECT 1 FROM db1.o UNION ALL SELECT fill FROM db1.o WITH OFFSET AS off",
+          "SELECT fill FROM phys.`db1.o` AS `db1.o` WITH OFFSET AS off", "WITH OFFSET"},
        }) {
     SCOPED_TRACE(sql);
     const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
@@ -10551,10 +10565,17 @@ TEST(StorageIntegrityShimSplice, KeywordAliasesAndArrayJoinKeepRestoresInPlace) 
     EXPECT_NE(resp.sql_after_rewrite().find(kept), std::string::npos) << resp.sql_after_rewrite();
     EXPECT_EQ(count(resp.sql_after_rewrite(), restored), 1u) << resp.sql_after_rewrite();
   }
-  // A select-list alias `as` before FROM does not hide the FROM list.
-  const auto ok = RunTableRefContext("SELECT 1 AS `as` FROM db1.o, db1.p AS x(c1, c2)", /*si=*/true, "db1", "phys");
-  EXPECT_EQ(ok.code(), rewriter::RewriteCode::Success) << ok.message();
-  EXPECT_NE(ok.sql_after_rewrite().find("AS x(c1, c2)"), std::string::npos) << ok.sql_after_rewrite();
+  // Keyword-spelled names elsewhere do not stop a restore that has one place.
+  for (const std::string sql : {"SELECT 1 AS `as` FROM db1.o, db1.p AS x(c1, c2)",
+                                "SELECT fill FROM db1.o AS x(c1, c2)",
+                                "SELECT 1 AS fill FROM db1.p, db1.o AS x(c1, c2)",
+                                "SELECT * FROM db1.a AS a INNER JOIN db1.b AS b ON a.group = b.group, db1.o AS x(c1, c2)",
+                                "WITH settings AS (SELECT 1 FROM db1.o) SELECT * FROM settings, db1.p AS x(c1, c2)"}) {
+    SCOPED_TRACE(sql);
+    const auto ok = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    EXPECT_EQ(ok.code(), rewriter::RewriteCode::Success) << ok.message();
+    EXPECT_NE(ok.sql_after_rewrite().find("AS x(c1, c2)"), std::string::npos) << ok.sql_after_rewrite();
+  }
 }
 
 // The pinned parser reads an alias column list itself, so a list the shim
@@ -10567,6 +10588,8 @@ TEST(StorageIntegrityShimSplice, ParsedAliasColumnListsAreWrappersToo) {
          "SELECT * FROM db1.o AS settings, db1.t AS a(c1, c2)",
          "SELECT * FROM (db1.t AS a(c1) CROSS JOIN db1.o)",
          "SELECT * FROM db1.t AS a(x /* ' */)",
+         // Nor is a tenant-filtered system table's WITH OFFSET put back.
+         "SELECT * FROM system.tables WITH OFFSET AS off",
        }) {
     SCOPED_TRACE(sql);
     const auto resp = RunTableRef(sql, /*si=*/true);

@@ -1390,6 +1390,9 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     if (targetTouchesStorageIntegrity(*bound, args)) {
       return reject_select_surface(*bound, std::string(kStorageIntegrityWrapperMessage));
     }
+    // A tenant-filtered system table is read through a derived table; its
+    // WITH OFFSET is left for the parser, which refuses it.
+    if (systemTenantTable(bound->database, bound->table)) continue;
 
     size_t end_index = i + 1;
     if (end_index + 2 < tokens.size() && tokens[end_index + 1].upper == "AS" &&
@@ -1567,8 +1570,9 @@ void restoreStorageIntegritySQL(
   // literals and quoted names, and a match inside one would put the restored
   // text inside caller data (F-ea0672bd05). A restore goes back right after
   // the table it was stripped from: its rewritten name, on token edges, then
-  // `AS <alias>`. spliceAtTokenBoundary then proves the result lexes as
-  // intended. Anything else fails closed.
+  // `AS <alias>`, and only when that occurs exactly once in the statement.
+  // spliceAtTokenBoundary then proves the result lexes as intended. Anything
+  // else fails closed.
   // Clause words that end a table expression at its own bracket depth.
   static const std::set<std::string> table_expression_ends = {"ON", "USING", "JOIN", "INNER", "LEFT",
     "RIGHT", "FULL", "CROSS", "ANY", "ALL", "ASOF", "SEMI", "ANTI", "GLOBAL", "ARRAY", "PASTE", "LOCAL",
@@ -1602,116 +1606,77 @@ void restoreStorageIntegritySQL(
       candidates.push_back(key);
       candidates.push_back(quotePhysical(key));
     }
-    // Which tokens a table may directly follow: a clause FROM, a table JOIN
-    // and a FROM-list comma. Nothing else does: not a select-list or
-    // function-argument comma, not an ARRAY JOIN expression list, not the
-    // FROM of `IS [NOT] DISTINCT FROM` or `WITH FILL FROM`.
-    std::vector<bool> table_starter(tokens.size(), false);
-    {
-      static const std::set<std::string> from_list_ends = {"WHERE", "PREWHERE", "GROUP", "HAVING", "WINDOW",
-        "QUALIFY", "ORDER", "LIMIT", "SETTINGS", "UNION", "INTERSECT", "EXCEPT", "SELECT", "FORMAT"};
-      // Nesting over every bracket kind: the lexer's depth counts only
-      // round brackets, and an array or map literal holds commas too.
-      int depth = 0;
-      std::map<int, bool> in_from;
-      // A word right after the keyword AS is an alias, not a clause: the
-      // formatter writes a keyword-spelled alias (`AS settings`, `AS group`,
-      // even `AS as`) bare. Stateful, so the alias `as` is not itself read
-      // as the keyword. FROM and SELECT are never one (the formatter quotes
-      // them), so `AS FROM` / `AS SELECT` stay clauses.
-      bool after_as = false;
-      // An ARRAY JOIN expression list is not a FROM list, and its JOIN
-      // starts no table; a later JOIN starts one again.
-      bool after_array = false;
-      for (size_t k = 0; k < tokens.size(); ++k) {
-        const auto &token = tokens[k];
-        if (token.kind == SQLToken::Kind::Symbol &&
-            (token.text == ")" || token.text == "]" || token.text == "}")) {
-          in_from.erase(depth);
-          depth = std::max(0, depth - 1);
-        }
-        const bool word = token.kind == SQLToken::Kind::Word;
-        const bool alias_word = after_as && word && token.upper != "FROM" && token.upper != "SELECT";
-        after_as = !alias_word && word && token.upper == "AS";
-        if (word && !alias_word) {
-          const std::string previous = k > 0 && tokens[k - 1].kind == SQLToken::Kind::Word ? tokens[k - 1].upper
-                                                                                             : std::string();
-          if (token.upper == "FROM" && previous != "DISTINCT" && previous != "FILL") {
-            in_from[depth] = true;
-            table_starter[k] = true;
-          } else if (token.upper == "JOIN" && !after_array) {
-            in_from[depth] = true;
-            table_starter[k] = true;
-          } else if (token.upper == "ARRAY" || from_list_ends.count(token.upper)) {
-            in_from[depth] = false;
-          }
-          after_array = token.upper == "ARRAY";
-        } else if (!word) {
-          after_array = false;
-        }
-        if (symbolIs(token, ",") && in_from[depth]) table_starter[k] = true;
-        if (token.kind == SQLToken::Kind::Symbol &&
-            (token.text == "(" || token.text == "[" || token.text == "{"))
-          ++depth;
-      }
-    }
-    // Token ranges [first, last] spelling the table, latest first.
-    std::vector<std::pair<size_t, size_t>> anchors;
+    // Every spelling of the table on token edges, not a qualifier or a call
+    // (`<name>.` / `<name>(`).
+    std::set<std::pair<size_t, size_t>> occurrences;
     for (const auto &candidate : candidates) {
       if (candidate.empty()) continue;
       for (size_t from = 0; from + candidate.size() <= sql.size();) {
         const size_t pos = sql.find(candidate, from);
         if (pos == std::string::npos) break;
+        from = pos + 1;
         const auto first = token_at_begin.find(pos);
         const auto last = token_at_end.find(pos + candidate.size());
-        if (first != token_at_begin.end() && last != token_at_end.end())
-          anchors.emplace_back(first->second, last->second);
-        from = pos + 1;
+        if (first == token_at_begin.end() || last == token_at_end.end()) continue;
+        const size_t next = last->second + 1;
+        if (next < tokens.size() && (symbolIs(tokens[next], ".") || symbolIs(tokens[next], "("))) continue;
+        occurrences.emplace(first->second, last->second);
       }
     }
-    std::sort(anchors.begin(), anchors.end(), [](const auto &left, const auto &right) {
-      return left.first > right.first;
-    });
-    anchors.erase(std::unique(anchors.begin(), anchors.end()), anchors.end());
-
-    std::optional<size_t> insert;
-    for (const auto &[first, last] : anchors) {
-      // In a table position: right after a clause FROM, a table JOIN or a
-      // FROM-list comma.
-      if (first == 0 || !table_starter[first - 1]) continue;
-      size_t next = last + 1;
-      // A name followed by `.` or `(` is a qualifier or a call, not the table.
-      if (next < tokens.size() && (symbolIs(tokens[next], ".") || symbolIs(tokens[next], "("))) continue;
+    // The restore goes back only where it is unambiguous: exactly one
+    // occurrence of the table, with its alias when it has one, in the whole
+    // rewritten statement. The table itself is always in it, so a single
+    // occurrence is the table. A keyword test cannot tell a table position
+    // from a column or alias the formatter writes bare (`from`, `join`,
+    // `fill`, `group` …), so none is trusted to choose among several;
+    // several fail closed.
+    std::vector<std::pair<size_t, size_t>> anchors;
+    for (const auto &[first, last] : occurrences) {
+      const size_t next = last + 1;
       const bool has_alias = next + 1 < tokens.size() && tokens[next].kind == SQLToken::Kind::Word &&
                              tokens[next].upper == "AS" && identifierToken(tokens[next + 1]);
-      if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
-        // `<table> AS <alias>` not already followed by a column list.
-        if (!has_alias || tokens[next + 1].text != restore.alias) continue;
-        if (next + 2 < tokens.size() && symbolIs(tokens[next + 2], "(")) continue;
-        insert = tokens[next + 1].end;
-        break;
-      }
-      // WITH OFFSET: after the table expression's own modifiers (alias,
-      // FINAL, SAMPLE …), before the first clause word or `,` at its depth or
-      // the bracket that closes it. A table already carrying one is taken.
-      const int depth = tokens[first].depth;
       if (!restore.alias.empty() && (!has_alias || tokens[next + 1].text != restore.alias)) continue;
-      if (has_alias) next += 2;
-      size_t k = next;
-      for (; k < tokens.size(); ++k) {
-        // A bracket closing the enclosing group has a smaller depth; a
-        // balanced group after the table (an alias column list) is skipped.
-        if (tokens[k].depth < depth) break;
-        if (tokens[k].depth > depth) continue;
-        if (symbolIs(tokens[k], ")")) continue;
-        if (symbolIs(tokens[k], ",")) break;
-        if (tokens[k].kind == SQLToken::Kind::Word && table_expression_ends.count(tokens[k].upper)) break;
+      anchors.emplace_back(first, last);
+    }
+    std::optional<size_t> insert;
+    if (anchors.size() == 1) {
+      const auto [first, last] = anchors.front();
+      size_t next = last + 1;
+      const bool has_alias = next + 1 < tokens.size() && tokens[next].kind == SQLToken::Kind::Word &&
+                             tokens[next].upper == "AS" && identifierToken(tokens[next + 1]);
+      // A further guard that can only refuse: the table follows FROM, JOIN
+      // or a comma.
+      const bool table_position =
+        first > 0 && (symbolIs(tokens[first - 1], ",") ||
+                       (tokens[first - 1].kind == SQLToken::Kind::Word &&
+                        (tokens[first - 1].upper == "FROM" || tokens[first - 1].upper == "JOIN")));
+      if (!table_position) {
+        // fail closed below
+      } else if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
+        // `<table> AS <alias>` not already followed by a column list.
+        if (has_alias && !(next + 2 < tokens.size() && symbolIs(tokens[next + 2], "(")))
+          insert = tokens[next + 1].end;
+      } else {
+        // WITH OFFSET: after the table expression's own modifiers (alias,
+        // FINAL, SAMPLE …), before the first clause word or `,` at its depth
+        // or the bracket that closes it. A table already carrying one is
+        // refused.
+        const int depth = tokens[first].depth;
+        if (has_alias) next += 2;
+        size_t k = next;
+        for (; k < tokens.size(); ++k) {
+          // A bracket closing the enclosing group has a smaller depth; a
+          // balanced group after the table (an alias column list) is skipped.
+          if (tokens[k].depth < depth) break;
+          if (tokens[k].depth > depth) continue;
+          if (symbolIs(tokens[k], ")")) continue;
+          if (symbolIs(tokens[k], ",")) break;
+          if (tokens[k].kind == SQLToken::Kind::Word && table_expression_ends.count(tokens[k].upper)) break;
+        }
+        const bool already = k < tokens.size() && tokens[k].kind == SQLToken::Kind::Word &&
+                             tokens[k].upper == "WITH" && k + 1 < tokens.size() && tokens[k + 1].upper == "OFFSET";
+        if (!already) insert = tokens[k - 1].end;
       }
-      if (k < tokens.size() && tokens[k].kind == SQLToken::Kind::Word && tokens[k].upper == "WITH" &&
-          k + 1 < tokens.size() && tokens[k + 1].upper == "OFFSET")
-        continue;
-      insert = tokens[k - 1].end;
-      break;
     }
     if (!insert || !spliceAtTokenBoundary(sql, *insert, restore.suffix)) {
       failed = true;
