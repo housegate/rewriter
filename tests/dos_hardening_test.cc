@@ -10,6 +10,8 @@
 
 #include <Parsers/ASTColumnsTransformers.h>
 #include <Parsers/ASTExpressionList.h>
+#include <Parsers/Access/ASTRolesOrUsersSet.h>
+#include <Parsers/Access/ASTRowPolicyName.h>
 #include <Parsers/ParserQuery.h>
 #include <gtest/gtest.h>
 
