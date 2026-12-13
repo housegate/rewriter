@@ -18,6 +18,12 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    # id-token: write lets the tailnet step below mint a GitHub OIDC token.
+    # GitHub never issues one to a fork pull request, a second barrier behind
+    # the same-repository condition above.
+    permissions:
+      contents: read
+      id-token: write
     # GitHub Actions supports queue:max as of 2026-08; actionlint 1.7.12's
     # schema lags. Local validation ignores only its exact unknown-queue-key
     # diagnostic. Queue wait occurs before this job and its timeout start.
@@ -33,6 +39,24 @@ jobs:
     # source-policy workflow; this same-repo risk is accepted for the frozen
     # Task 12 design and must be called out in the pull request.
     steps:
+      - name: Join the tailnet as an ephemeral CI node
+        # The build host is reachable only through a private tailnet subnet
+        # route. The job's GitHub OIDC token is exchanged, through a Tailscale
+        # federated identity, for an ephemeral node tagged tag:rewriter-ci, so
+        # no long-lived Tailscale credential exists. The tailnet policy lets
+        # that tag reach only the build host's sshd. The action logs the node
+        # out in its post step, and the control plane then removes it.
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
+        with:
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:rewriter-ci
+          # Linux nodes ignore subnet routes unless asked; keep the runner's
+          # own DNS so the ghcr.io and GitHub endpoints resolve as before.
+          args: --accept-routes --accept-dns=false
+          # No actions/cache entry shared across runs for the binary.
+          use-cache: 'false'
+
       - name: Configure SSH
         env:
           SSH_KEY: ${{ secrets.BUILD_HOST_SSH_KEY }}
@@ -78,7 +102,7 @@ jobs:
             echo 'error: the BUILD_HOST and BUILD_HOST_USER secrets must be set' >&2
             exit 1
           fi
-          ssh -p 30100 -o BatchMode=yes -o IdentitiesOnly=yes \
+          ssh -p 22 -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=10 "${BUILD_HOST_USER}@${BUILD_HOST}" \
             "bash -s -- '$EVENT_NAME' '$SHA'" <<'REMOTE'

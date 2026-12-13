@@ -350,6 +350,15 @@ ClickHouse commit created from upstream ClickHouse on first use (`--depth=1`, co
 too), so a submodule bump never moves another commit's tree or the dev
 workdir's.
 
+The build box is reachable only through a private tailnet. Each SSH-bearing
+job first joins it with `tailscale/github-action` as an ephemeral
+`tag:rewriter-ci` node: the job's GitHub OIDC token (`id-token: write`) is
+exchanged through a Tailscale federated identity, so no Tailscale secret is
+stored, and the tailnet policy lets that tag reach only the build host's sshd.
+Secrets `TS_OIDC_CLIENT_ID` and `TS_AUDIENCE` name the federated identity;
+`BUILD_HOST`, `BUILD_HOST_USER`, `BUILD_HOST_SSH_KEY` and
+`BUILD_HOST_KNOWN_HOSTS` name the host as before.
+
 PR and release jobs share `concurrency: group: build-box`; GitHub's queued
 concurrency is backed by a host-side `flock`, so neither concurrent PRs nor a
 tag release can mutate the shared checkout together. PR builds use
