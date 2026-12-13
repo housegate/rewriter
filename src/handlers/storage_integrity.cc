@@ -1332,9 +1332,10 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     }
   }
 
-  // Likewise, strip an ordinary table's alias column list long enough for
-  // the pinned parser to build the AST. SI-bound lists are rejected because
-  // substituting the table with a derived query would change their meaning.
+  // Likewise, reject an SI-bound alias column list before parsing:
+  // substituting the table with a derived query would change its meaning.
+  // An ordinary table's list is left for the pinned parser, which reads it
+  // into column_aliases.
   // A clause keyword followed by "(" is not an implicit alias with a column
   // list: `FROM o WHERE (a, b) IN x`, `FROM o LIMIT (SELECT …)`,
   // `JOIN b USING (k)`, `FROM o JOIN (SELECT …)` (spec 2026-09-26 inventory

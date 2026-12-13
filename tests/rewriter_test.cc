@@ -10416,7 +10416,7 @@ TEST(TableRefDecoding, StorageIntegrityScanDecodesLikeClickHouse) {
 // name, which could sit inside the client's own string literal. A list
 // carrying a string literal then closed that literal and appended arbitrary
 // top-level SQL (UNION ALL SELECT … FROM system.query_log) to a Success.
-TEST(StorageIntegrityShimSplice, OnlyPlainNameListsAreStrippedAndPutBack) {
+TEST(StorageIntegrityShimSplice, NonPlainAliasListsAreTheParsersOwn) {
   // No list is spliced back any more: the parser either refuses it or reads
   // it itself, and then the output is the formatter's own spelling of the
   // statement, the client's string literal intact (nullopt: must be refused).
