@@ -4139,7 +4139,10 @@ TEST(Materialize, RefusesUninspectableAndBareReferences) {
                           "SELECT * APPLY(x -> x + now()) FROM t", "SELECT arrayMap(rand32, [1])",
                           "SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY rand())",
                           "SHOW TABLES WHERE name = toString(now())"}) {
-    auto resp = RunMaterialize(MatReq(sql));
+    auto req = MatReq(sql);
+    req.mutable_inputs()->set_now_unix_ns(1710000000000000000LL);
+    req.mutable_inputs()->add_random_uint64_values(13);
+    auto resp = RunMaterialize(req);
     EXPECT_EQ(resp.code(), rewriter::MaterializeCode::MaterializeUnsupportedStatement) << sql;
     EXPECT_EQ(resp.replacements_size(), 0);
     EXPECT_EQ(resp.sql_after_materialization(), sql);

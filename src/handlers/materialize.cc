@@ -3,6 +3,7 @@
 
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTShowColumnsQuery.h>
 #include <Parsers/ASTShowIndexesQuery.h>
@@ -244,6 +245,10 @@ void Materializer::visit(ASTPtr &node) {
 
   // The formatter reads these slots directly. Replacing a copy in
   // children would leave the original expression in the signed SQL.
+  // Named windows may also appear in children on some parser builds.
+  // Reject before visiting any expression or consuming random inputs.
+  if (const auto *select = node->as<DB::ASTSelectQuery>(); select && select->window())
+    return fail(MatErr::Unsupported, "named WINDOW materialization is unsupported");
   bool field_only = false;
   forEachFieldOnlyMember(*node, [&](const ASTPtr &) { field_only = true; });
   if (field_only)
