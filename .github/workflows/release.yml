@@ -1,6 +1,21 @@
 name: release
 
 on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      version:
+        required: false
+        type: string
+    # Only these comparisons come from the caller. The protected job gets
+    # RELEASE_* from its environment, never from the caller or via inherit.
+    secrets:
+      BUILD_HOST:
+        required: true
+      BUILD_HOST_USER:
+        required: true
   workflow_dispatch:
     inputs:
       ref:
@@ -18,7 +33,7 @@ permissions: {}
 
 jobs:
   build-and-push:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'housegate/rewriter' && github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'
     environment: release
     runs-on: ubuntu-latest
     # 120s lock wait + the 85-minute critical section, then the image copy
@@ -31,6 +46,7 @@ jobs:
       id-token: write
     concurrency:
       group: rewriter-release
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Resolve ref and version
@@ -46,6 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
+          : "${CI_HOST:?missing CI host comparison}" "${CI_USER:?missing CI user comparison}"
           [[ "$REF" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && ${#REF} -le 129 ]]
           [[ -z "$VERSION" || "$VERSION" == "${REF#v}" ]]
           [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$HOST" != "$CI_HOST" ]]
@@ -1378,7 +1395,7 @@ jobs:
             echo 'error: scripts.sh did not restore the required ClickHouse symlinks' >&2
             exit 1
           fi
-          ./scripts.sh docker build "$version"
+          REWRITER_RELEASE_BUILD=1 ./scripts.sh docker build "$version"
           # Only an explicit missing manifest permits publication. Auth, transport
           # and other registry errors must never be treated as a free version.
           require_unused() {

@@ -440,7 +440,11 @@ docker_build_image() {
     echo ">>> [2/3] Build Docker image"
     (
       cd docker/bare
-      docker buildx build --no-cache --load --platform linux/amd64 . \
+      local flags=()
+      if [[ "${REWRITER_RELEASE_BUILD:-}" == 1 ]]; then
+          flags=(--no-cache --load)
+      fi
+      docker buildx build ${flags[@]+"${flags[@]}"} --platform linux/amd64 . \
           -t "${repo}:${ver}"
     )
 

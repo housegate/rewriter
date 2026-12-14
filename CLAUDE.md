@@ -71,7 +71,7 @@ Under the hood `build` runs `cmake -B build -GNinja -DENABLE_RUST=OFF -DENABLE_T
 
 ### Cutting a release
 
-Don't bump versions by hand. Use the `cut-release` workflow (`Actions → cut-release → Run workflow`). It tags `main` as `vX.Y.Z` in UTC — first cut of a new UTC day bumps Y (minor), subsequent cuts same day bump Z (patch) — then dispatches `release.yml` which builds the docker image on the build host, pushes it to the private registry from there, and pushes the same image to `ghcr.io/housegate/rewriter` from the runner.
+Don't bump versions by hand. Use the `cut-release` workflow (`Actions → cut-release → Run workflow`). It tags `main` as `vX.Y.Z` in UTC — first cut of a new UTC day bumps Y (minor), subsequent cuts same day bump Z (patch) — then calls `release.yml` as the original actor which builds the docker image on the build host, pushes it to the private registry from there, and pushes the same image to `ghcr.io/housegate/rewriter` from the runner.
 
 ### Shared compiler cache (ClickHouse objects across checkouts)
 
@@ -368,7 +368,7 @@ independent review and no bypass. Set `RELEASE_BUILD_HOST`,
 `RELEASE_TS_OIDC_CLIENT_ID`, and `RELEASE_TS_AUDIENCE` only there.
 Restrict the federated identity to the release environment and
 `tag:rewriter-release` to the release SSH endpoint. Provision Clang 22,
-build dependencies, jq, Docker Buildx and the scoped registry helper
+build dependencies, jq, Docker Buildx gcloud on PATH and the scoped registry helper
 before use. Only tags containing the cold `release-build` command can ship.
 Never retry a partial publish by overwriting an existing version.
 

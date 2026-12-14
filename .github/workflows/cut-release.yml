@@ -7,7 +7,7 @@ name: cut-release
 #   - Y (minor): auto-bumped on the first cut of each UTC day; Z resets to 0.
 #   - Z (patch): auto-bumped on subsequent cuts within the same UTC day.
 #
-# After tagging, this workflow dispatches release.yml for the new tag so the
+# After tagging, this workflow calls release.yml for the new tag so the
 # docker image gets built + pushed after environment approval.
 
 on:
@@ -28,15 +28,19 @@ on:
 
 concurrency:
   group: cut-release
+  queue: max
   cancel-in-progress: false
 
 permissions:
-  contents: write   # tag push + release create
-  actions: write    # gh workflow run release.yml
+  contents: read
 
 jobs:
   cut:
     if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.next.outputs.next }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -137,18 +141,6 @@ jobs:
             --title "$NEW" \
             --generate-notes
 
-      - name: Trigger release.yml (docker build)
-        if: inputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW: ${{ steps.next.outputs.next }}
-        run: |
-          set -euo pipefail
-          gh workflow run release.yml \
-            --ref main \
-            -f ref="$NEW" \
-            -f version="${NEW#v}"
-
       - name: Summary
         env:
           NEW: ${{ steps.next.outputs.next }}
@@ -164,6 +156,21 @@ jobs:
               echo "- Mode: **dry run** (no tag, no release, no downstream build)"
             else
               echo "- Tag + release: https://github.com/${{ github.repository }}/releases/tag/$NEW"
-              echo "- Docker build: release.yml dispatched with \`version=${NEW#v}\`"
+              echo "- Docker build: release.yml requires independent approval"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Reuse the initiating run so environment self-review checks see the human
+  # actor. Dispatching a second run with GITHUB_TOKEN would change the actor.
+  publish:
+    needs: cut
+    if: inputs.dry_run != 'true'
+    permissions:
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.cut.outputs.tag }}
+    secrets:
+      BUILD_HOST: ${{ secrets.BUILD_HOST }}
+      BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
