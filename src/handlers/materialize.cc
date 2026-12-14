@@ -2,6 +2,10 @@
 #include "handlers/materialize.h"
 
 #include <Parsers/ASTFunction.h>
+#include <Parsers/ASTIdentifier.h>
+#include <Parsers/ASTShowTablesQuery.h>
+#include <Parsers/ASTShowColumnsQuery.h>
+#include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTInsertQuery.h>
 #include <Parsers/ASTLiteral.h>
 #include <Parsers/ExpressionListParsers.h>
@@ -67,7 +71,7 @@ bool isKnownNondeterministic(const std::string &n) {
   static const std::unordered_set<std::string> known = {
     "any","anylast","blocknumber","blocksize","curdate","current_date",
     "current_timestamp","datetimetouuidv7","fuzzbits","fuzzquery",
-    "generaterandomstructure","generateserialid","generatesnowflakeid",
+    "generaterandom","generaterandomstructure","generateserialid","generatesnowflakeid",
     "generateuuidv4","generateuuidv7","localtime","localtimestamp","now","now64",
     "nowinblock","nowinblock64","obfuscatequery","quantile","quantiles","rand",
     "rand32","rand64","randbernoulli","randbinomial","randcanonical",
@@ -83,6 +87,13 @@ bool isKnownNondeterministic(const std::string &n) {
 }
 
 struct Materializer {
+  std::function<bool()> cancelled;
+  size_t nodes_left = 100000;
+  bool stopped() {
+    if (cancelled && cancelled()) fail(MatErr::InvalidInput, "materialization cancelled");
+    return err != MatErr::None;
+  }
+
   // inputs (non-owning views into the request)
   std::optional<int64_t> now_unix_ns;
   const google::protobuf::RepeatedField<uint64_t> *rand_u64 = nullptr;
@@ -227,7 +238,30 @@ ASTPtr Materializer::build(const std::string &lname, const std::string &original
 }
 
 void Materializer::visit(ASTPtr &node) {
-  if (err != MatErr::None || !node) return;
+  if (!node || err != MatErr::None) return;
+  if (!nodes_left) return fail(MatErr::Unsupported, "materialization work limit exceeded");
+  if ((--nodes_left % 256) == 0 && stopped()) return;
+
+  // The formatter reads these slots directly. Replacing a copy in
+  // children would leave the original expression in the signed SQL.
+  bool field_only = false;
+  forEachFieldOnlyMember(*node, [&](const ASTPtr &) { field_only = true; });
+  if (field_only)
+    return fail(MatErr::Unsupported, "field-only materialization is unsupported");
+  if (const auto *apply = node->as<DB::ASTColumnsApplyTransformer>();
+      apply && isKnownNondeterministic(toLower(apply->func_name)))
+    return fail(MatErr::Unsupported, "volatile APPLY reference");
+  if (const auto *id = node->as<DB::ASTIdentifier>();
+      id && !id->isParam() && isKnownNondeterministic(toLower(id->name())))
+    return fail(MatErr::Unsupported, "bare volatile reference");
+  if (const auto *show = node->as<DB::ASTShowTablesQuery>();
+      show && (show->where_expression || show->limit_length))
+    return fail(MatErr::Unsupported, "unsupported SHOW clause");
+  if (const auto *show = node->as<DB::ASTShowColumnsQuery>();
+      show && (show->where_expression || show->limit_length))
+    return fail(MatErr::Unsupported, "unsupported SHOW clause");
+  if (const auto *show = node->as<DB::ASTShowIndexesQuery>(); show && show->where_expression)
+    return fail(MatErr::Unsupported, "unsupported SHOW clause");
 
   if (auto *fn = node->as<DB::ASTFunction>()) {
     const std::string lname = toLower(fn->name);
@@ -265,11 +299,17 @@ void Materializer::visit(ASTPtr &node) {
 // Split raw VALUES bytes into top-level "(...)" row interiors (text between a
 // depth-0 '(' and its matching ')'), skipping string/comment tokens via the
 // lexer. Returns false on malformed input (unbalanced parens / stray tokens).
-bool splitValuesRows(const char *data, const char *end, std::vector<std::string> &rows) {
+bool splitValuesRows(const char *data, const char *end, std::vector<std::string> &rows, Materializer &m) {
   DB::Lexer lexer(data, end);
   int depth = 0;
+  size_t tokens = 0;
   const char *row_start = nullptr;
   for (DB::Token tok = lexer.nextToken(); !tok.isEnd(); tok = lexer.nextToken()) {
+    if ((++tokens % 256) == 0 && m.stopped()) return false;
+    if (tokens > 100000) {
+      m.fail(MatErr::Unsupported, "VALUES token budget exceeded");
+      return false;
+    }
     if (tok.isError()) return false;
     if (tok.type == DB::TokenType::OpeningRoundBracket) {
       if (depth == 0) row_start = tok.end;  // interior begins after '('
@@ -278,6 +318,10 @@ bool splitValuesRows(const char *data, const char *end, std::vector<std::string>
       if (depth == 0) return false;
       --depth;
       if (depth == 0 && row_start) {
+        if (rows.size() >= 4096) {
+          m.fail(MatErr::Unsupported, "VALUES row budget exceeded");
+          return false;
+        }
         rows.emplace_back(row_start, tok.begin);  // interior = [start, ')')
         row_start = nullptr;
       }
@@ -327,9 +371,10 @@ bool materializeRow(const std::string &interior, Materializer &m, std::string &o
 bool materializeValuesData(const char *data, const char *end, Materializer &m,
                            std::string &out) {
   std::vector<std::string> rows;
-  if (!splitValuesRows(data, end, rows)) return false;
+  if (!splitValuesRows(data, end, rows, m)) return m.err != MatErr::None;
   std::string acc;
   for (size_t i = 0; i < rows.size(); ++i) {
+    if (m.stopped()) return true;
     std::string row_sql;
     if (!materializeRow(rows[i], m, row_sql)) return false;
     if (m.err != MatErr::None) return true;  // fail-closed column; stop
@@ -360,7 +405,8 @@ std::optional<std::string> resolveProfile(const rewriter::MaterializationPolicy 
 } // namespace
 
 void materialize(const rewriter::MaterializeSQLRequest *request,
-                 rewriter::MaterializeSQLResponse *response) {
+                 rewriter::MaterializeSQLResponse *response,
+                 const std::function<bool()> &cancelled) {
   const std::string &sql = request->sql();
   response->set_sql(sql);
   response->set_sql_after_materialization(sql);
@@ -396,12 +442,13 @@ void materialize(const rewriter::MaterializeSQLRequest *request,
   }
 
   Materializer m;
+  m.cancelled = cancelled;
   if (request->inputs().has_now_unix_ns()) m.now_unix_ns = request->inputs().now_unix_ns();
   m.rand_u64 = &request->inputs().random_uint64_values();
   m.rand_f64 = &request->inputs().random_float64_values();
   m.uuids = &request->inputs().uuid_values();
 
-  m.visit(ast);
+  if (!m.stopped()) m.visit(ast);
 
   if (m.err != MatErr::None) {
     response->set_code(m.err == MatErr::Unsupported

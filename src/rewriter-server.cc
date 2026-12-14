@@ -833,7 +833,14 @@ grpc::Status RewriterServiceImpl::Optimize(
 }
 
 void RewriterServiceImpl::doMaterializeSQL(
-  const MaterializeSQLRequest *request, MaterializeSQLResponse *response) {
+  const MaterializeSQLRequest *request, MaterializeSQLResponse *response,
+  std::function<bool()> cancelled) {
+  const size_t limit = rewriter_limits::maxRequestSqlBytes();
+  if ((limit && request->sql().size() > limit) || (cancelled && cancelled())) {
+    response->set_code(rewriter::MaterializeCode::MaterializeInvalidRequest);
+    response->set_message("materialization cancelled or input too large");
+    return;
+  }
   const std::string sql_id = shortSqlHash(request->sql());
   const auto t0 = std::chrono::steady_clock::now();
 
@@ -853,14 +860,14 @@ void RewriterServiceImpl::doMaterializeSQL(
     }
   } _access_log{sql_id, response, t0, request->sql().size()};
 
-  rewriter_handlers::materialize(request, response);
+  rewriter_handlers::materialize(request, response, cancelled);
 }
 
 grpc::Status RewriterServiceImpl::MaterializeSQL(
-  ServerContext * /*context*/,
+  ServerContext *context,
   const MaterializeSQLRequest *request,
   MaterializeSQLResponse *response) {
-  doMaterializeSQL(request, response);
+  doMaterializeSQL(request, response, [context] { return context && context->IsCancelled(); });
   return grpc::Status::OK;
 }
 

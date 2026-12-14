@@ -4134,17 +4134,31 @@ TEST(Materialize, CurrentTimestampParensToDateTime) {
   EXPECT_EQ(resp.replacements(0).literal_sql(), "toDateTime(1710000000)");
 }
 
-// ClickHouse-vs-polyglot divergence: bare SQL-standard keywords (no parens) are
-// parsed as IDENTIFIERS, not functions (and error as UNKNOWN_IDENTIFIER at
-// execution — they are not volatile in ClickHouse). The materializer correctly
-// leaves them untouched (unlike the Go/polyglot materializer).
-TEST(Materialize, BareKeywordIdentifiersLeftAlone) {
-  auto req = MatReq("SELECT CURRENT_TIMESTAMP, CURRENT_DATE, localtime");
-  req.mutable_inputs()->set_now_unix_ns(1710000000123456789LL);
-  auto resp = RunMaterialize(req);
-  EXPECT_EQ(resp.code(), rewriter::MaterializeCode::MaterializeSuccess);
+TEST(Materialize, RefusesUninspectableAndBareReferences) {
+  for (const auto *sql : {"SELECT CURRENT_TIMESTAMP", "SELECT CURRENT_DATE", "SELECT * APPLY(rand) FROM t",
+                          "SELECT * APPLY(x -> x + now()) FROM t", "SELECT arrayMap(rand32, [1])",
+                          "SELECT sum(x) OVER w FROM t WINDOW w AS (ORDER BY rand())",
+                          "SHOW TABLES WHERE name = toString(now())"}) {
+    auto resp = RunMaterialize(MatReq(sql));
+    EXPECT_EQ(resp.code(), rewriter::MaterializeCode::MaterializeUnsupportedStatement) << sql;
+    EXPECT_EQ(resp.replacements_size(), 0);
+    EXPECT_EQ(resp.sql_after_materialization(), sql);
+  }
+}
+
+TEST(Materialize, ValuesRowBudgetAndCancellation) {
+  std::string sql = "INSERT INTO t VALUES (1)";
+  for (size_t i = 0; i < 4096; ++i) sql += ",(1)";
+  auto resp = RunMaterialize(MatReq(sql));
+  EXPECT_EQ(resp.code(), rewriter::MaterializeCode::MaterializeUnsupportedStatement);
   EXPECT_EQ(resp.replacements_size(), 0);
-  EXPECT_EQ(resp.sql_after_materialization(), resp.sql());  // echoed verbatim
+  auto req = MatReq("INSERT INTO t VALUES (1),(2),(3)");
+  RewriterServiceImpl service;
+  rewriter::MaterializeSQLResponse cancelled;
+  int checks = 0;
+  service.doMaterializeSQL(&req, &cancelled, [&] { return ++checks >= 4; });
+  EXPECT_EQ(cancelled.code(), rewriter::MaterializeCode::MaterializeInvalidRequest);
+  EXPECT_EQ(cancelled.replacements_size(), 0);
 }
 
 // Full Go-parity scalar set (parens forms — bare CURRENT_DATE is a CH identifier).

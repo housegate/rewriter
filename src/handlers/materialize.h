@@ -6,6 +6,7 @@
 // and no RNG — all values come from request.inputs().
 #pragma once
 
+#include <functional>
 #include <string>
 
 #include "rewriter.grpc.pb.h"
@@ -19,6 +20,7 @@ inline constexpr const char *kDefaultMaterializationProfileId = "sentio-p1-nonde
 // the boundary; failures are reported via response.code() with sql_after_
 // materialization == request.sql().
 void materialize(const rewriter::MaterializeSQLRequest *request,
-                 rewriter::MaterializeSQLResponse *response);
+                 rewriter::MaterializeSQLResponse *response,
+                 const std::function<bool()> &cancelled = {});
 
 } // namespace rewriter_handlers
