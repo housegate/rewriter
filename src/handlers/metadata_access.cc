@@ -367,18 +367,33 @@ bool nodeReadsMetadata(const DB::IAST &node) {
     if (isProtectedDatabase(insert->getDatabase())) return true;
     // Inline VALUES rows are bytes after the tree, which the Values reader
     // evaluates as expressions (dictGet(…), (SELECT …), version()). Only
-    // literals are accepted: a row holding any word but NULL / TRUE / FALSE /
-    // NAN / INF, or that does not tokenize, is refused.
+    // literal tokens are accepted: numbers, strings, NULL / TRUE / FALSE /
+    // NAN / INF, signs, brackets, commas and semicolons. A comment or any
+    // backslash is refused too: the SQL lexer's view of such bytes can
+    // diverge from the Values reader's (an unfinished `\x` escape makes the
+    // reader consume the closing quote and read what the lexer took for a
+    // string as an expression).
     if (lowerAscii(insert->format) == "values" && insert->hasInlinedData()) {
       if (!insert->data || insert->end < insert->data) return true;
-      std::vector<DB::Token> tokens;
-      if (!significantTokens(std::string_view(insert->data, static_cast<size_t>(insert->end - insert->data)), tokens))
-        return true;
-      for (const auto &token : tokens) {
-        if (token.type == DB::TokenType::BareWord && !wordIs(token, "null") && !wordIs(token, "true")
-            && !wordIs(token, "false") && !wordIs(token, "nan") && !wordIs(token, "inf"))
+      const std::string_view data(insert->data, static_cast<size_t>(insert->end - insert->data));
+      if (data.find('\\') != std::string_view::npos) return true;
+      DB::Lexer lexer(data.data(), data.data() + data.size());
+      for (DB::Token token = lexer.nextToken(); !token.isEnd(); token = lexer.nextToken()) {
+        switch (token.type) {
+        case DB::TokenType::Whitespace: case DB::TokenType::Number: case DB::TokenType::StringLiteral:
+        case DB::TokenType::Comma: case DB::TokenType::Semicolon: case DB::TokenType::Minus:
+        case DB::TokenType::Plus: case DB::TokenType::OpeningRoundBracket:
+        case DB::TokenType::ClosingRoundBracket: case DB::TokenType::OpeningSquareBracket:
+        case DB::TokenType::ClosingSquareBracket:
+          continue;
+        case DB::TokenType::BareWord:
+          if (wordIs(token, "null") || wordIs(token, "true") || wordIs(token, "false") || wordIs(token, "nan")
+              || wordIs(token, "inf"))
+            continue;
           return true;
-        if (token.type == DB::TokenType::QuotedIdentifier) return true;
+        default:
+          return true;  // a comment, a quoted identifier, an operator, a lexer error
+        }
       }
     }
   }

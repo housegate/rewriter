@@ -212,6 +212,10 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "INSERT INTO Transfer (x) VALUES (version())",
     "INSERT INTO Transfer (x) VALUES ((SELECT name FROM system.users LIMIT 1))",
     "INSERT INTO Transfer (x) FORMAT Values (version())",
+    // Cursor Bugbot: payloads the SQL lexer reads as comments or strings.
+    "INSERT INTO Transfer (x, y) VALUES ('\\x', ' , (SELECT name FROM system.users LIMIT 1), ')",
+    "INSERT INTO Transfer (x) VALUES (1) /* (version()) */",
+    "INSERT INTO Transfer (x) VALUES ('a\\'b')",
     "SELECT 1 SETTINGS select = '(SELECT groupArray(name) FROM system.users)'",
     "SELECT * FROM Transfer SETTINGS filter = '1 IN (SELECT 1 FROM system.users)'",
     "SELECT * FROM query_log SETTINGS database = 'system'",
