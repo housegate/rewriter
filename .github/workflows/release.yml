@@ -9,12 +9,26 @@ on:
       version:
         required: false
         type: string
-    # Only these comparisons come from the caller. The protected job gets
-    # RELEASE_* from its environment, never from the caller or via inherit.
+    # Allowlist the names required by workflow_call. Provision RELEASE_* only
+    # in the protected job environment, never at repository or org scope.
     secrets:
       BUILD_HOST:
         required: true
       BUILD_HOST_USER:
+        required: true
+      RELEASE_BUILD_HOST:
+        required: true
+      RELEASE_BUILD_HOST_KNOWN_HOSTS:
+        required: true
+      RELEASE_BUILD_HOST_SSH_KEY:
+        required: true
+      RELEASE_BUILD_HOST_USER:
+        required: true
+      RELEASE_IMAGE_REPOSITORY:
+        required: true
+      RELEASE_TS_AUDIENCE:
+        required: true
+      RELEASE_TS_OIDC_CLIENT_ID:
         required: true
   workflow_dispatch:
     inputs:
