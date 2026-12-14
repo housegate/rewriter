@@ -228,3 +228,29 @@ TEST(ErrorRedaction, ContainsIdentifierIsBoundaryDelimitedAndCaseSensitive) {
   rewriter_error::WorkBudget spent(4);
   EXPECT_FALSE(rewriter_error::containsIdentifier("physical_db_1 is long", "physical_db_1", spent).has_value());
 }
+
+TEST(ErrorExecutionContext, AcknowledgesOnlyVerifiedReplay) {
+  RewriteErrorMessageRequest req;
+  req.set_sql("SELECT 1");
+  req.set_error_message("query failed");
+  EXPECT_FALSE(run(req).execution_context_applied());
+  req.set_executed_sql("SELECT 1");
+  EXPECT_TRUE(run(req).execution_context_applied());
+  req.set_executed_sql("SELECT 2");
+  expectWithheld(run(req), "execution context mismatch", "SELECT 2");
+  req.set_executed_sql("");
+  expectWithheld(run(req), "unsafe execution context", "SELECT 1");
+  req.clear_executed_sql();
+  req.clear_sql();
+  expectWithheld(run(req), "unsafe execution context", "SELECT 1");
+  req.set_sql("SELECT 1");
+  req.add_redacted_literals("fixture-secret");
+  req.set_error_message("partial fixture-sec");
+  const auto hidden = run(req);
+  EXPECT_FALSE(hidden.execution_context_applied());
+  expectWithheld(hidden, "unsafe execution context", "fixture-sec");
+  req.clear_redacted_literals();
+  req.set_sql("SELECT * FROM system.tables");
+  req.set_refuse_metadata_access(true);
+  expectWithheld(run(req), "rewrite failed", "fixture-sec");
+}
