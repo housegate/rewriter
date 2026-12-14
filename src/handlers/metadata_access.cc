@@ -94,6 +94,21 @@ bool unreadableQualified(const std::string &name) {
   return unquoteName(name).find('.') != std::string::npos && !splitQualified(name);
 }
 
+// Whether a name argument is spelled only with what the checks here can read:
+// ASCII letters, digits, `_`, `$`, `-` (never `--`), `.` and the backtick /
+// double quotes unquoteName removes. ClickHouse parses a "[db.]name" string
+// with its SQL lexer, which skips comments ('system/**/.d',
+// 'system--x\n.d'), whitespace and a leading byte-order mark that the plain
+// string comparison does not, so any other byte is refused as possibly naming
+// a protected database.
+bool readableName(const std::string &name) {
+  if (name.find("--") != std::string::npos) return false;
+  return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+           || c == '-' || c == '.' || c == '`' || c == '"';
+  });
+}
+
 size_t argumentCount(const DB::ASTFunction &fn) {
   return fn.arguments ? fn.arguments->children.size() : 0;
 }
@@ -122,7 +137,7 @@ std::optional<std::string> staticName(const DB::ASTFunction &fn, size_t index) {
 // (`jdbc('dsn', '', 'query_log')` reads the DSN's default database).
 bool databaseArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
   const auto database = staticName(fn, index);
-  return !database || unquoteName(*database).empty() || isProtectedDatabase(*database);
+  return !database || !readableName(*database) || unquoteName(*database).empty() || isProtectedDatabase(*database);
 }
 
 // Whether a "db.table" (or bare table) argument may name a protected table:
@@ -131,7 +146,7 @@ bool databaseArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
 bool qualifiedArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
   const auto name = staticName(fn, index);
   if (!name) return true;
-  if (unreadableQualified(*name)) return true;
+  if (!readableName(*name) || unreadableQualified(*name)) return true;
   const auto qualified = splitQualified(*name);
   return qualified && isProtectedDatabase(qualified->first);
 }
@@ -145,7 +160,7 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     // expression cannot be proven to stay outside the protected databases.
     if (count <= 1) return true;
     const auto second = staticName(fn, 1);
-    if (!second || unreadableQualified(*second)) return true;
+    if (!second || !readableName(*second) || unreadableQualified(*second)) return true;
     if (const auto qualified = splitQualified(*second)) return isProtectedDatabase(qualified->first);
     // A two-argument call needs a qualified db.table; a bare name cannot show
     // which database it addresses.
@@ -167,7 +182,7 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     if (count == 1) {
       // An unqualified table inherits the session database: not provably safe.
       const auto table = staticName(fn, 0);
-      if (!table) return true;
+      if (!table || !readableName(*table)) return true;
       const auto qualified = splitQualified(*table);
       return !qualified || isProtectedDatabase(qualified->first);
     }
@@ -257,15 +272,23 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
 // joinGet* and ClickHouse 26.7's naiveBayesClassifier* (it reads the
 // NAIVE_BAYES dictionary it names), whose first argument is "[db.]name"
 // (rewriter-go engine.IsStringLookup).
+// The name argument must be a string literal: in an expression a bare
+// identifier can be a WITH alias of any string (`WITH 'system.d' AS d SELECT
+// dictGet(d, …)`), which staticName would read as the name `d`.
 bool stringLookupMayReachMetadata(const DB::ASTFunction &fn, const std::string &name) {
+  const auto string_literal = [&fn](size_t index) {
+    if (argumentCount(fn) <= index) return false;
+    const auto *literal = fn.arguments->children[index]->as<DB::ASTLiteral>();
+    return literal && literal->value.getType() == DB::Field::Types::String;
+  };
   if (name.starts_with("dict") || name == "joinget" || name == "joingetornull"
       || name.starts_with("naivebayesclassifier"))
-    return argumentCount(fn) < 1 || qualifiedArgumentMayBeProtected(fn, 0);
+    return !string_literal(0) || qualifiedArgumentMayBeProtected(fn, 0);
   if (name == "hascolumnintable") {
     // hasColumnInTable([hostname[, user[, password]],] database, table, column):
     // the remote-host forms address another server and are refused outright.
     if (argumentCount(fn) != 3) return true;
-    return databaseArgumentMayBeProtected(fn, 0);
+    return !string_literal(0) || databaseArgumentMayBeProtected(fn, 0);
   }
   return false;
 }
@@ -330,6 +353,13 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   }
   if (const auto *create = node.as<DB::ASTCreateQuery>()) {
     if (isProtectedDatabase(create->as_database)) return true;
+    // A database engine with arguments (MySQL, PostgreSQL, SQLite, the
+    // Materialized* engines, …) connects to another server, whose argument
+    // layout differs from the table function of the same name
+    // (PostgreSQL('host', 'db', 'user', 'password', 'schema')): refused.
+    if (create->database && !create->table && create->storage && create->storage->engine
+        && create->storage->engine->arguments && !create->storage->engine->arguments->children.empty())
+      return true;
   }
   if (const auto *command = node.as<DB::ASTAlterCommand>()) {
     if (isProtectedDatabase(command->from_database) || isProtectedDatabase(command->to_database)) return true;

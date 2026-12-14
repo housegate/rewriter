@@ -173,6 +173,22 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT * FROM mysql('127.0.0.1:9004', 'shop', 'orders', 'u', password = 'p')",
     "CREATE TABLE leak (a String) ENGINE = MySQL('127.0.0.1:9004', 'system', 'users', 'u', 'p')",
     "CREATE TABLE leak (a String) ENGINE = JDBC('datasource', 'system', 'users')",
+    // Second review: names the SQL lexer reads past, WITH aliases, and
+    // database engines.
+    "SELECT dictGet('system/**/.d', 'c', 1)",
+    "SELECT * FROM dictionary('system/**/.d')",
+    "SELECT joinGet('system/**/.t', 'a', 1)",
+    "SELECT * FROM remote('127.0.0.1:9000', 'system/**/.query_log')",
+    "SELECT * FROM loop('system/**/.query_log')",
+    "SELECT * FROM remote('127.0.0.1:9000', '\xEF\xBB\xBFsystem.query_log')",
+    "SELECT dictGet('system--x\n.d', 'c', 1)",
+    "SELECT * FROM merge('system/**/', '^query_log$')",
+    "WITH 'system.d' AS d SELECT dictGet(d, 'c', 1)",
+    "WITH 'system.t' AS t SELECT joinGet(t, 'a', 1)",
+    "WITH 'system.m' AS m SELECT naiveBayesClassifier(m, 'text')",
+    "WITH 'system' AS db SELECT hasColumnInTable(db, 'users', 'name')",
+    "CREATE DATABASE leak ENGINE = PostgreSQL('127.0.0.1:9005', 'shop', 'u', 'p', 'system')",
+    "CREATE DATABASE leak ENGINE = MySQL('127.0.0.1:9004', 'shop', 'u', 'p')",
     // Cursor Bugbot on PR 19: a dotted name with no single "db.table"
     // reading once its quotes are gone.
     "SELECT dictGet('\"system\".\"a.b\"', 'c', 1)",
