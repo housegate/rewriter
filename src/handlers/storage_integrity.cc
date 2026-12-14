@@ -352,13 +352,15 @@ std::string upper(std::string value) {
 // decoder here once read `db\N1`.t as a table other than db1.t, so the scan
 // took an Active table's wrapper for an ordinary one's. Depth counts round
 // brackets only; a Lexer error ends the scan (ClickHouse's parser refuses the
-// same text).
-std::vector<SQLToken> tokenizeSQL(const std::string &sql) {
+// same text) and, when `lexer_error` is given, sets it.
+std::vector<SQLToken> tokenizeSQL(const std::string &sql, bool *lexer_error = nullptr) {
   std::vector<SQLToken> out;
   int depth = 0;
+  if (lexer_error) *lexer_error = false;
   DB::Lexer lexer(sql.data(), sql.data() + sql.size());
   for (;;) {
     const DB::Token token = lexer.nextToken();
+    if (token.isError() && lexer_error) *lexer_error = true;
     if (token.isEnd() || token.isError()) break;
     if (!token.isSignificant()) continue;
     const size_t begin = static_cast<size_t>(token.begin - sql.data());
@@ -532,19 +534,6 @@ bool rejectLexicalStorageIntegrityTarget(rewriter::RewriteSQLResponse *response,
   response->set_code(code);
   response->set_message(storageIntegrityPhysicalRejectMessage(physical + "." + target.table));
   return true;
-}
-
-std::string trimCopy(std::string value) {
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
-    value.erase(value.begin());
-  while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
-  return value;
-}
-
-std::string formatMappedTarget(const std::string &mapped) {
-  const auto dot = mapped.find('.');
-  if (dot == std::string::npos) return quoteIdent(mapped);
-  return quoteIdent(mapped.substr(0, dot)) + "." + quoteIdent(mapped.substr(dot + 1));
 }
 
 std::optional<NamespaceRef> decodeDictionarySource(const DB::ASTCreateQuery &create) {
@@ -1179,7 +1168,6 @@ bool prepareStorageIntegritySQL(const std::string &sql,
   if (!compatibility) return false;
   compatibility->original_sql = sql;
   compatibility->parse_sql = sql;
-  compatibility->restores.clear();
 
   const auto tokens = tokenizeSQL(sql);
   if (tokens.empty()) return false;
@@ -1283,12 +1271,6 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     }
   }
 
-  struct Edit {
-    size_t begin;
-    size_t end;
-  };
-  std::vector<Edit> edits;
-
   // Bind WITH OFFSET to the immediately preceding table expression. This is
   // deliberately token-based: whitespace variants are equivalent and a
   // string literal containing the words is not a modifier.
@@ -1322,22 +1304,10 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     if (targetTouchesStorageIntegrity(*bound, args)) {
       return reject_select_surface(*bound, std::string(kStorageIntegrityWrapperMessage));
     }
-
-    size_t end_index = i + 1;
-    if (end_index + 2 < tokens.size() && tokens[end_index + 1].upper == "AS" &&
-        identifierToken(tokens[end_index + 2])) {
-      end_index += 2;
-    } else if (end_index + 1 < tokens.size() && identifierToken(tokens[end_index + 1])) {
-      ++end_index;
-    }
-    StorageIntegritySQLCompatibility::Restore restore;
-    restore.kind = StorageIntegritySQLCompatibility::Restore::Kind::WithOffset;
-    restore.database = bound->database;
-    restore.table = bound->table;
-    restore.suffix =
-      " " + trimCopy(sql.substr(tokens[i].begin, tokens[end_index].end - tokens[i].begin));
-    compatibility->restores.push_back(std::move(restore));
-    edits.push_back({tokens[i].begin, tokens[end_index].end});
+    // Anything else is left in the text: the pinned parser has no WITH
+    // OFFSET and refuses it, as it does when storage-integrity is inactive.
+    // The shim never removes source text it would have to put back after
+    // the AST rewrite (F-ea0672bd05).
   }
 
   // PREWHERE is a query-level clause evaluated against the FROM clause's main
@@ -1362,9 +1332,10 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     }
   }
 
-  // Likewise, strip an ordinary table's alias column list long enough for
-  // the pinned parser to build the AST. SI-bound lists are rejected because
-  // substituting the table with a derived query would change their meaning.
+  // Likewise, reject an SI-bound alias column list before parsing:
+  // substituting the table with a derived query would change its meaning.
+  // An ordinary table's list is left for the pinned parser, which reads it
+  // into column_aliases.
   // A clause keyword followed by "(" is not an implicit alias with a column
   // list: `FROM o WHERE (a, b) IN x`, `FROM o LIMIT (SELECT …)`,
   // `JOIN b USING (k)`, `FROM o JOIN (SELECT …)` (spec 2026-09-26 inventory
@@ -1423,102 +1394,12 @@ bool prepareStorageIntegritySQL(const std::string &sql,
     if (targetTouchesStorageIntegrity(*target, args)) {
       return reject_select_surface(*target, std::string(kStorageIntegrityWrapperMessage));
     }
-    StorageIntegritySQLCompatibility::Restore restore;
-    restore.kind = StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns;
-    restore.database = target->database;
-    restore.table = target->table;
-    restore.alias = alias;
-    restore.suffix = sql.substr(tokens[cursor].begin, tokens[close].end - tokens[cursor].begin);
-    compatibility->restores.push_back(std::move(restore));
-    edits.push_back({tokens[cursor].begin, tokens[close].end});
+    // Any other list stays in the text: the pinned parser reads it into
+    // the table expression's column_aliases, and the AST wrapper checks
+    // judge it like FINAL and SAMPLE (F-ea0672bd05).
   }
 
-  std::sort(edits.begin(), edits.end(), [](const Edit &left, const Edit &right) {
-    return left.begin > right.begin;
-  });
-  for (const auto &edit : edits) {
-    if (edit.begin <= edit.end && edit.end <= compatibility->parse_sql.size())
-      compatibility->parse_sql.erase(edit.begin, edit.end - edit.begin);
-  }
   return false;
-}
-
-void restoreStorageIntegritySQL(
-  rewriter::RewriteSQLResponse *response, const StorageIntegritySQLCompatibility &compatibility) {
-  if (!response || response->code() != rewriter::RewriteCode::Success ||
-      compatibility.restores.empty())
-    return;
-  std::string sql = response->sql_after_rewrite();
-  bool failed = false;
-  for (auto it = compatibility.restores.rbegin(); it != compatibility.restores.rend(); ++it) {
-    const auto &restore = *it;
-    if (restore.kind == StorageIntegritySQLCompatibility::Restore::Kind::AliasColumns) {
-      const std::string plain = " AS " + restore.alias;
-      const std::string quoted = " AS " + quoteIdent(restore.alias);
-      size_t pos = sql.rfind(plain);
-      size_t length = plain.size();
-      if (pos == std::string::npos) {
-        pos = sql.rfind(quoted);
-        length = quoted.size();
-      }
-      if (pos == std::string::npos) {
-        failed = true;
-        break;
-      }
-      sql.insert(pos + length, restore.suffix);
-      continue;
-    }
-
-    const std::string key =
-      restore.database.empty() ? restore.table : restore.database + "." + restore.table;
-    std::vector<std::string> candidates;
-    if (const auto mapped = response->table_rewrites().find(key);
-      mapped != response->table_rewrites().end()) {
-      candidates.push_back(formatMappedTarget(mapped->second));
-      candidates.push_back(mapped->second);
-      candidates.push_back(quotePhysical(mapped->second));
-    }
-    candidates.push_back(formatMappedTarget(key));
-    candidates.push_back(key);
-    candidates.push_back(quotePhysical(key));
-    size_t anchor = std::string::npos;
-    size_t anchor_length = 0;
-    for (const auto &candidate : candidates) {
-      const size_t pos = sql.rfind(candidate);
-      if (pos != std::string::npos && (anchor == std::string::npos || pos > anchor)) {
-        anchor = pos;
-        anchor_length = candidate.size();
-      }
-    }
-    if (anchor == std::string::npos) {
-      failed = true;
-      break;
-    }
-    size_t insert = sql.size();
-    const std::vector<std::string> boundaries = {" ON ",
-      " JOIN ",
-      ", ",
-      " WHERE ",
-      " PREWHERE ",
-      " GROUP ",
-      " ORDER ",
-      " HAVING ",
-      " LIMIT ",
-      " SETTINGS "};
-    for (const auto &boundary : boundaries) {
-      const size_t pos = sql.find(boundary, anchor + anchor_length);
-      if (pos != std::string::npos) insert = std::min(insert, pos);
-    }
-    sql.insert(insert, restore.suffix);
-  }
-  if (failed) {
-    response->set_sql_after_rewrite(compatibility.original_sql);
-    response->set_statement_type(rewriter::STATEMENT_TYPE_UNSPECIFIED);
-    response->set_code(rewriter::RewriteCode::RewriteError);
-    response->set_message(std::string(kStorageIntegrityWrapperMessage));
-    return;
-  }
-  response->set_sql_after_rewrite(std::move(sql));
 }
 
 bool astReferencesIdentifier(const DB::ASTPtr &ast, const std::string &name) {

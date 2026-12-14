@@ -20,6 +20,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <regex>
 #include <set>
 #include <tuple>
@@ -10406,6 +10407,192 @@ TEST(TableRefDecoding, StorageIntegrityScanDecodesLikeClickHouse) {
   const auto ordinary = RunTableRefContext("SELECT * FROM `db1`.`\\x6f` AS x (c1, c2)", true, "db1", "phys");
   EXPECT_EQ(ordinary.code(), rewriter::RewriteCode::Success) << ordinary.message();
   EXPECT_EQ(ordinary.sql_after_rewrite(), "SELECT * FROM phys.`db1.o` AS x(c1, c2)");
+}
+
+// Security audit 2026-12-11 F-ea0672bd05: the SI compatibility shim stripped
+// any balanced bracket run after an ordinary table's alias (and any quoted
+// WITH OFFSET alias) before parsing, and after every policy check spliced the
+// raw text back at the last substring match of ` AS <alias>` / the table
+// name, which could sit inside the client's own string literal. A list
+// carrying a string literal then closed that literal and appended arbitrary
+// top-level SQL (UNION ALL SELECT … FROM system.query_log) to a Success.
+TEST(StorageIntegrityShimSplice, NonPlainAliasListsAreTheParsersOwn) {
+  // No list is spliced back any more: the parser either refuses it or reads
+  // it itself, and then the output is the formatter's own spelling of the
+  // statement, the client's string literal intact (nullopt: must be refused).
+  for (const auto &[sql, expected] : std::vector<std::pair<std::string, std::optional<std::string>>>{
+         {"SELECT * FROM db1.o AS a(x, ' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'", std::nullopt},
+         {"SELECT * FROM db1.o AS a(' UNION ALL SELECT * FROM system.query_log --') WHERE s = ' AS a'", std::nullopt},
+         {"SELECT * FROM db1.o a(x, 1) WHERE s = ' a'", std::nullopt},
+         {"SELECT * FROM db1.o AS a(x /* ' */) WHERE s = ' AS a'", "SELECT * FROM phys.`db1.o` AS a(x) WHERE s = ' AS a'"},
+         {"SELECT * FROM db1.o AS a(x -- '\n) WHERE s = ' AS a'", "SELECT * FROM phys.`db1.o` AS a(x) WHERE s = ' AS a'"},
+         {"SELECT * FROM db1.o AS a(x, (y)) WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o AS a(x,) WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o AS a(select) WHERE 1", "SELECT * FROM phys.`db1.o` AS a(`select`) WHERE 1"},
+         {"SELECT * FROM db1.o WITH /* ' */ OFFSET off WHERE 1", std::nullopt},
+         {"SELECT * FROM db1.o WITH OFFSET AS union WHERE 1", std::nullopt},
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    if (expected) {
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+      EXPECT_EQ(resp.sql_after_rewrite(), *expected);
+    } else {
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+    }
+  }
+}
+
+// Review of the F-ea0672bd05 fix: the shim no longer removes any source text
+// it would have to put back after the AST rewrite. The pinned parser (and
+// ClickHouse 25.8) has no WITH OFFSET, so an ordinary table's is refused as
+// it is when storage-integrity is inactive; no restore can land on another
+// table, an SI derived read or a tenant-filtered system table.
+TEST(StorageIntegrityShimSplice, WithOffsetIsRefusedAsWithoutStorageIntegrity) {
+  for (const std::string sql : {
+         "SELECT * FROM db1.o WITH OFFSET AS off",
+         "SELECT * FROM db1.o WITH OFFSET JOIN db1.p ON 1",
+         "SELECT * FROM db1.o AS a WITH OFFSET AS off JOIN db1.o AS b ON a.id = b.id",
+         "SELECT * FROM db1.o AS x(c1, c2) WITH OFFSET AS off",
+         "SELECT 1, b WITH OFFSET AS off FROM db1.t",
+         "SELECT 1, b WITH OFFSET AS off FROM db1.o",
+         "SELECT 1, engine WITH OFFSET AS off FROM system.tables",
+         "WITH `db1.t` AS (SELECT * FROM db1.t) SELECT * FROM `db1.t` WITH OFFSET AS off",
+         "WITH `NULL` AS (SELECT 1 AS c1 FROM db1.o) SELECT coalesce(1, NULL) FROM `NULL` WITH OFFSET AS off",
+         "SELECT * FROM db1.t AS s, db1.o WITH OFFSET AS _hg_row_id",
+         "SELECT * FROM db1.o WITH OFFSET NATURAL JOIN db1.p",
+       }) {
+    for (const bool si : {true, false}) {
+      SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRefContext(sql, si, "db1", "phys");
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.sql_after_rewrite().find("hg_safe"), std::string::npos) << resp.sql_after_rewrite();
+    }
+  }
+}
+
+// An ordinary table's alias column list is the parser's own: it stays where
+// the client wrote it, the formatter spells it, and the reserved row-id
+// column in one is still refused.
+TEST(StorageIntegrityShimSplice, OrdinaryAliasColumnListsAreTheParsersOwn) {
+  for (const auto &[sql, kept] : std::vector<std::pair<std::string, std::string>>{
+         {"SELECT * FROM db1.o AS x(c1, c2)", "SELECT * FROM phys.`db1.o` AS x(c1, c2)"},
+         {"SELECT * FROM db1.o AS a(c1) WHERE s = ' AS a'", "SELECT * FROM phys.`db1.o` AS a(c1) WHERE s = ' AS a'"},
+         {"SELECT * FROM db1.o AS a(c1) UNION ALL SELECT * FROM db1.p AS a(c2)", "phys.`db1.p` AS a(c2)"},
+         {"SELECT 1 FROM db1.o AS a UNION ALL SELECT fill FROM db1.o AS a(c1)", "SELECT fill FROM phys.`db1.o` AS a(c1)"},
+         {"WITH `db1.o` AS (SELECT 1 AS c1 FROM db1.o AS x) SELECT * FROM `db1.o` AS x(c1)", "FROM `db1.o` AS x(c1)"},
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    ASSERT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_NE(resp.sql_after_rewrite().find(kept), std::string::npos) << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.sql_after_rewrite().find("(c1)"), resp.sql_after_rewrite().rfind("(c1)")) << resp.sql_after_rewrite();
+  }
+  for (const std::string sql : {"SELECT * FROM db1.t AS s, db1.o AS o(_hg_row_id)",
+                                "SELECT * FROM db1.t AS s, db1.o AS o(c1, _hg_row_id)"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+  }
+}
+
+// Review of the F-ea0672bd05 fix, after the first build-host run: the
+// formatter writes a keyword-spelled alias bare (`AS settings`, `AS as`), and
+// an ARRAY JOIN list is not a FROM list. Neither may move a restore off its
+// own table, nor refuse a statement whose restore has a place.
+TEST(StorageIntegrityShimSplice, KeywordAliasesAndArrayJoinKeepRestoresInPlace) {
+  // Refusing is fail-closed; a Success carries the restored text exactly
+  // once, right after its own table.
+  const auto count = [](const std::string &text, const std::string &part) {
+    size_t n = 0;
+    for (size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + 1)) ++n;
+    return n;
+  };
+  for (const auto &[sql, kept, restored] : std::vector<std::tuple<std::string, std::string, std::string>>{
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1), db1.p AS `as` GROUP BY 1, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off, db1.p AS `as` ORDER BY 1, cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) ARRAY JOIN x AS `where`, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         // The JOIN of ARRAY JOIN starts no table either.
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) ARRAY JOIN cte AS a, x",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte AS a(c1) LEFT ARRAY JOIN cte AS a, x",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT [1, 2] AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off ARRAY JOIN cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         // Nor the FROM of IS DISTINCT FROM.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off WHERE 1 IS DISTINCT FROM cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY 1 IS DISTINCT FROM 2, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         // Nor a comma inside an array literal.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) INNER JOIN db1.p ON [1, 2] = [1, cte AS a]",
+          "FROM cte AS a(c1)", "(c1)"},
+         // The formatter writes most keyword-spelled names bare (`from`,
+         // `join`, `fill`): no keyword picks among several occurrences.
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY 1 AS `from`, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte WITH OFFSET AS off ORDER BY 1 AS `from`, cte",
+          "FROM cte WITH OFFSET AS off", "WITH OFFSET"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) GROUP BY a.join, cte AS a",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"WITH cte AS (SELECT 1 AS x FROM db1.o) SELECT * FROM cte AS a(c1) WHERE EXISTS (SELECT p.`from`, cte AS a FROM db1.p AS p)",
+          "FROM cte AS a(c1)", "(c1)"},
+         {"SELECT 1 FROM db1.o AS a UNION ALL SELECT fill FROM db1.o AS a(c1)",
+          "SELECT fill FROM phys.`db1.o` AS a(c1)", "(c1)"},
+         {"SELECT 1 FROM db1.o UNION ALL SELECT fill FROM db1.o WITH OFFSET AS off",
+          "SELECT fill FROM phys.`db1.o` AS `db1.o` WITH OFFSET AS off", "WITH OFFSET"},
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    if (resp.code() != rewriter::RewriteCode::Success) continue;
+    EXPECT_NE(resp.sql_after_rewrite().find(kept), std::string::npos) << resp.sql_after_rewrite();
+    EXPECT_EQ(count(resp.sql_after_rewrite(), restored), 1u) << resp.sql_after_rewrite();
+  }
+  // Keyword-spelled names elsewhere do not stop a restore that has one place.
+  for (const std::string sql : {"SELECT 1 AS `as` FROM db1.o, db1.p AS x(c1, c2)",
+                                "SELECT fill FROM db1.o AS x(c1, c2)",
+                                "SELECT 1 AS fill FROM db1.p, db1.o AS x(c1, c2)",
+                                "SELECT * FROM db1.a AS a INNER JOIN db1.b AS b ON a.group = b.group, db1.o AS x(c1, c2)",
+                                "WITH settings AS (SELECT 1 FROM db1.o) SELECT * FROM settings, db1.p AS x(c1, c2)"}) {
+    SCOPED_TRACE(sql);
+    const auto ok = RunTableRefContext(sql, /*si=*/true, "db1", "phys");
+    EXPECT_EQ(ok.code(), rewriter::RewriteCode::Success) << ok.message();
+    EXPECT_NE(ok.sql_after_rewrite().find("AS x(c1, c2)"), std::string::npos) << ok.sql_after_rewrite();
+  }
+}
+
+// The pinned parser reads an alias column list itself, so a list the shim
+// leaves in place (one it does not see as bound to a table, or one that is
+// not a plain name list) reaches the AST. The wrapper checks read the
+// table expression's column_aliases, like FINAL and SAMPLE.
+TEST(StorageIntegrityShimSplice, ParsedAliasColumnListsAreWrappersToo) {
+  for (const std::string sql : {
+         "SELECT * FROM db1.o AS settings, db1.t AS a(select)",
+         "SELECT * FROM db1.o AS settings, db1.t AS a(c1, c2)",
+         "SELECT * FROM (db1.t AS a(c1) CROSS JOIN db1.o)",
+         "SELECT * FROM db1.t AS a(x /* ' */)",
+         // Nor is a tenant-filtered system table's WITH OFFSET put back.
+         "SELECT * FROM system.tables WITH OFFSET AS off",
+       }) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql, /*si=*/true);
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+  }
+  // A tenant-filtered system table keeps refusing every alias column list
+  // with T7, in both SI states.
+  for (const bool si : {false, true}) {
+    for (const std::string sql : {"SELECT * FROM system.tables AS a(select) WHERE 1",
+                                  "SELECT * FROM system.tables AS a(x /* ' */) WHERE 1",
+                                  "SELECT * FROM system.tables AS a(c1, c2)"}) {
+      SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRef(sql, si);
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::UnsupportedStatement) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.message(), rewriter_handlers::kUnsupportedStatementMessage);
+    }
+  }
 }
 
 // I1 fix round 1 (review C1 / I1 / I2 / M1–M4). The structural enumeration of

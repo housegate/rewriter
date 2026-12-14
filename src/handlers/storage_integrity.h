@@ -151,30 +151,22 @@ struct StorageIntegrityReadRef {
   bool inside_non_view_table_function = false;
 };
 
-// Compatibility shim for SI syntax accepted by the Go parser but absent from
-// the pinned ClickHouse parser (WITH OFFSET, table alias column lists, and
-// star RENAME). It tokenizes source SQL so literals/comments cannot trigger
-// policy, rejects SI-bound wrappers, and temporarily removes ordinary-bound
-// syntax so it can be restored after the AST rewrite.
+// Lexical pre-parse checks for SI syntax the Go parser accepts (WITH OFFSET,
+// table alias column lists, star RENAME). It tokenizes source SQL so
+// literals/comments cannot trigger policy and rejects SI-bound wrappers
+// before parsing. It never edits the statement: the pinned parser reads
+// alias column lists itself (the AST wrapper checks judge them) and refuses
+// WITH OFFSET, so nothing has to be put back after the AST rewrite
+// (security audit 2026-12-11 F-ea0672bd05).
 struct StorageIntegritySQLCompatibility {
-  struct Restore {
-    enum class Kind { WithOffset, AliasColumns } kind;
-    std::string database;
-    std::string table;
-    std::string alias;
-    std::string suffix;
-  };
   std::string original_sql;
   std::string parse_sql;
-  std::vector<Restore> restores;
 };
 
 bool prepareStorageIntegritySQL(const std::string &sql,
   const rewriter::RewriteTableDynamicArgs &args,
   rewriter::RewriteSQLResponse *response,
   StorageIntegritySQLCompatibility *compatibility);
-void restoreStorageIntegritySQL(
-  rewriter::RewriteSQLResponse *response, const StorageIntegritySQLCompatibility &compatibility);
 
 // How a one-part IN operand is read by collectStorageIntegrityNamespaceRefs.
 enum class InOperandReading {
