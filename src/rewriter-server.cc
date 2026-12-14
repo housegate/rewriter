@@ -847,9 +847,13 @@ grpc::Status RewriterServiceImpl::Optimize(
 void RewriterServiceImpl::doMaterializeSQL(
   const MaterializeSQLRequest *request, MaterializeSQLResponse *response,
   std::function<bool()> cancelled) {
+  response->Clear();
   const size_t limit = rewriter_limits::maxRequestSqlBytes();
   if ((limit && request->sql().size() > limit) || (cancelled && cancelled())) {
     response->set_code(rewriter::MaterializeCode::MaterializeInvalidRequest);
+    response->set_sql(request->sql());
+    response->set_sql_after_materialization(request->sql());
+    response->set_materializer_profile_id(rewriter_handlers::kDefaultMaterializationProfileId);
     response->set_message("materialization cancelled or input too large");
     return;
   }
