@@ -44,6 +44,7 @@ RewriteErrorMessageResponse runDynamic(
 
 void expectWithheld(const RewriteErrorMessageResponse &resp, const std::string &reason, const std::string &leak) {
   EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success);
+  EXPECT_FALSE(resp.execution_context_applied());
   if (reason.empty())
     EXPECT_EQ(resp.message().rfind("error message withheld: ", 0), 0u) << resp.message();
   else
@@ -234,7 +235,11 @@ TEST(ErrorExecutionContext, AcknowledgesOnlyVerifiedReplay) {
   req.set_sql("SELECT 1");
   req.set_error_message("query failed");
   EXPECT_FALSE(run(req).execution_context_applied());
+  req.set_refuse_metadata_access(true);
+  expectWithheld(run(req), "unsafe execution context", "query failed");
   req.set_executed_sql("SELECT 1");
+  EXPECT_TRUE(run(req).execution_context_applied());
+  req.set_refuse_metadata_access(false);
   EXPECT_TRUE(run(req).execution_context_applied());
   req.set_executed_sql("SELECT 2");
   expectWithheld(run(req), "execution context mismatch", "SELECT 2");
@@ -251,6 +256,7 @@ TEST(ErrorExecutionContext, AcknowledgesOnlyVerifiedReplay) {
   expectWithheld(hidden, "unsafe execution context", "fixture-sec");
   req.clear_redacted_literals();
   req.set_sql("SELECT * FROM system.tables");
+  req.set_executed_sql(req.sql());
   req.set_refuse_metadata_access(true);
   expectWithheld(run(req), "rewrite failed", "fixture-sec");
 }

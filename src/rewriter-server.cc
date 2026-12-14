@@ -635,6 +635,7 @@ void RewriterServiceImpl::doRewriteErrorMessage(
   // Never try to match secret fragments against ClickHouse quoting or
   // truncation. A request carrying redaction literals is always withheld.
   if (request->redacted_literals_size() != 0 || request->sql().find_first_not_of(" \t\n\r\v\f") == std::string::npos
+      || (request->refuse_metadata_access() && !request->has_executed_sql())
       || (request->has_executed_sql() && request->executed_sql().find_first_not_of(" \t\n\r\v\f") == std::string::npos)) {
     return withhold("unsafe execution context");
   }
@@ -757,7 +758,7 @@ void RewriterServiceImpl::doRewriteErrorMessage(
     if (found) return withhold("physical name remained");
   }
 
-  response->set_execution_context_applied(request->has_executed_sql() || request->refuse_metadata_access());
+  response->set_execution_context_applied(request->has_executed_sql());
   response->set_error_after_rewrite(err);
   response->set_message("success");
   response->set_code(rewriter::Success);
