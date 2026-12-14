@@ -8,9 +8,7 @@ name: cut-release
 #   - Z (patch): auto-bumped on subsequent cuts within the same UTC day.
 #
 # After tagging, this workflow dispatches release.yml for the new tag so the
-# docker image gets built + pushed too. (A tag push made by GITHUB_TOKEN does
-# NOT trigger the `push: tags:['v*']` listener in release.yml; that's a GH
-# safeguard against recursive workflow triggers. Hence the explicit dispatch.)
+# docker image gets built + pushed after environment approval.
 
 on:
   workflow_dispatch:
@@ -38,15 +36,19 @@ permissions:
 
 jobs:
   cut:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       TZ: UTC
     steps:
+      - name: Require the exact main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - name: Checkout main with full history
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -80,10 +82,10 @@ jobs:
             bump="$BUMP"
             if [ "$bump" = "auto" ]; then
               if [ "$last_date" = "$today" ]; then
-                bump=patch
+                bump='patch'
                 reason="same UTC day as $last → patch bump"
               else
-                bump=minor
+                bump='minor'
                 reason="new UTC day (last cut $last_date) → minor bump"
               fi
             else

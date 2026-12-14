@@ -1,15 +1,13 @@
 name: release
 
 on:
-  push:
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       ref:
-        description: 'Git ref (tag or branch) to build'
+        description: 'Reviewed vX.Y.Z tag on main'
         required: true
       version:
-        description: 'Docker tag to publish (default: strip leading v from ref)'
+        description: 'Optional matching X.Y.Z (derived from ref)'
         required: false
 
 # The build host is reached only over SSH through the private tailnet and never
@@ -20,6 +18,8 @@ permissions: {}
 
 jobs:
   build-and-push:
+    if: github.ref == 'refs/heads/main'
+    environment: release
     runs-on: ubuntu-latest
     # 120s lock wait + the 85-minute critical section, then the image copy
     # from the build host and the ghcr.io push.
@@ -29,77 +29,47 @@ jobs:
     permissions:
       packages: write
       id-token: write
-    # Keep releases in the same non-evicting queue as CI. GitHub supports
-    # queue:max as of 2026-08; actionlint 1.7.12 needs the same narrow ignore
-    # documented in ci.yml until its schema catches up.
     concurrency:
-      group: build-box
-      queue: max
+      group: rewriter-release
       cancel-in-progress: false
     steps:
       - name: Resolve ref and version
         id: ver
-        # Event values reach the shell only through env, never through ${{ }}
-        # inside the script: a ref or input containing quotes or $(...) must
-        # not become shell code in a job that later holds the SSH key.
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_REF: ${{ inputs.ref }}
-          INPUT_VERSION: ${{ inputs.version }}
-          EVENT_REF_NAME: ${{ github.ref_name }}
+          REF: ${{ inputs.ref }}
+          VERSION: ${{ inputs.version }}
+          HOST: ${{ secrets.RELEASE_BUILD_HOST }}
+          HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+          CI_HOST: ${{ secrets.BUILD_HOST }}
+          CI_USER: ${{ secrets.BUILD_HOST_USER }}
+          IMAGE: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            REF=$INPUT_REF
-            VERSION=$INPUT_VERSION
-          else
-            REF=$EVENT_REF_NAME
-            VERSION=''
-          fi
-          if [ -z "$VERSION" ]; then
-            # Strip a leading 'v' from the ref to form a default version.
-            VERSION="${REF#v}"
-          fi
-          # A short tag or branch name (no refs/ prefix, no "..", no leading
-          # "-" or "/"), and a valid Docker tag.
-          if [[ ! "$REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] || \
-             [[ "$REF" == *..* ]] || [[ "$REF" == refs/* ]]; then
-            echo 'error: ref must be a plain tag or branch name' >&2
-            exit 1
-          fi
-          if [[ ! "$VERSION" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
-            echo 'error: version must be a valid Docker tag' >&2
-            exit 1
-          fi
-          echo "ref=$REF"         >> "$GITHUB_OUTPUT"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Ref=$REF Version=$VERSION"
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$REF" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && ${#REF} -le 129 ]]
+          [[ -z "$VERSION" || "$VERSION" == "${REF#v}" ]]
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$HOST" != "$CI_HOST" ]]
+          [[ "$HOST_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$HOST_USER" != "$CI_USER" ]]
+          [[ "$IMAGE" =~ ^[a-z0-9-]+-docker[.]pkg[.]dev/[a-z0-9._/-]+$ ]]
+          printf 'ref=%s\nversion=%s\n' "$REF" "${REF#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Join the tailnet as an ephemeral CI node
-        # The build host is reachable only through a private tailnet subnet
-        # route. The job's GitHub OIDC token is exchanged, through a Tailscale
-        # federated identity, for an ephemeral node tagged tag:rewriter-ci, so
-        # no long-lived Tailscale credential exists. The tailnet policy lets
-        # that tag reach only the build host's sshd. The action logs the node
-        # out in its post step, and the control plane then removes it.
+      - name: Join the release-only tailnet route
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
-          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
-          audience: ${{ secrets.TS_AUDIENCE }}
-          tags: tag:rewriter-ci
-          # The action always passes --accept-routes, which the subnet route
-          # to the build host needs. Keep the runner's own DNS so the ghcr.io
-          # and GitHub endpoints resolve as before.
+          oauth-client-id: ${{ secrets.RELEASE_TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.RELEASE_TS_AUDIENCE }}
+          tags: tag:rewriter-release
           args: --accept-dns=false
-          # No actions/cache entry shared across runs for the binary.
           use-cache: 'false'
 
       - name: Configure SSH
         env:
-          SSH_KEY: ${{ secrets.BUILD_HOST_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.BUILD_HOST_KNOWN_HOSTS }}
+          SSH_KEY: ${{ secrets.RELEASE_BUILD_HOST_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.RELEASE_BUILD_HOST_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
+          : "${SSH_KEY:?release SSH key required}" "${KNOWN_HOSTS:?pinned release host keys required}"
+          umask 077
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "$SSH_KEY"     > ~/.ssh/id_ed25519
@@ -108,16 +78,12 @@ jobs:
           chmod 644 ~/.ssh/known_hosts
 
       - name: Build and push from one locked build-host checkout
-        # Keep checkout, rebuild, and image publication under one flock. If CI
-        # ran between these operations, the shared ClickHouse tree could change.
-        # rebuild (not build) preserves the release cache and re-runs CMake so
-        # the freshly checked-out tag supplies REWRITER_VERSION.
         env:
           REF: ${{ steps.ver.outputs.ref }}
           VERSION: ${{ steps.ver.outputs.version }}
-          BUILD_HOST: ${{ secrets.BUILD_HOST }}
-          BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
-          IMAGE_REPOSITORY: ${{ secrets.IMAGE_REPOSITORY }}
+          BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
+          BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+          IMAGE_REPOSITORY: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
         run: |
           set -euo pipefail
           printf -v ref_q '%q' "$REF"
@@ -132,7 +98,7 @@ jobs:
           ssh -p 22 -o BatchMode=yes -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes -o ServerAliveInterval=30 \
             -o ServerAliveCountMax=10 "${BUILD_HOST_USER}@${BUILD_HOST}" \
-            "bash -s -- $ref_q $version_q $image_q $run_key" <<'REMOTE'
+            "bash -s -- $ref_q $version_q $image_q $run_key $GITHUB_SHA" <<'REMOTE'
           set -euo pipefail
           export GIT_NO_REPLACE_OBJECTS=1
           ref=$1
@@ -143,51 +109,41 @@ jobs:
             exit 1
           fi
           # The image this run builds, saved for the runner to push to ghcr.io.
+          umask 077
+          mkdir -p "$HOME/ci"
           image_tar=$HOME/ci/rewriter-release-images/$4.tar
 
           lock_path=$HOME/ci/rewriter-build-box.lock
           echo 'Waiting up to 120s for the defensive build-host lock.'
           if ! flock --exclusive --wait 120 --close "$lock_path" \
             timeout --signal=TERM --kill-after=30s 85m \
-            bash -s -- "$ref" "$version" "$image_tar" <<'CRITICAL'
+            bash -s -- "$ref" "$version" "$image_tar" "$5" <<'CRITICAL'
           set -euo pipefail
           export GIT_NO_REPLACE_OBJECTS=1
           ref=$1
           version=$2
           image_tar=$3
-          echo 'Acquired the shared build-box lock.'
-
-          cd "$HOME/ci/rewriter"
-          if [ -n "$(git for-each-ref --format='%(refname)' refs/replace/)" ] || \
-             [ -e "$(git rev-parse --git-path info/grafts)" ]; then
-            echo 'error: replacement refs or legacy grafts exist in the release repository' >&2
-            exit 1
-          fi
-          # Submodules are fetched explicitly below (see ci.yml).
-          git fetch --tags --prune --force --no-recurse-submodules origin \
-            '+refs/heads/*:refs/remotes/origin/*'
-          # Resolve only a fetched tag or a fetched origin branch, never a
-          # stale local branch of this persistent checkout.
-          if expected_sha="$(git rev-parse --verify --quiet --end-of-options "refs/tags/$ref^{commit}")"; then
-            :
-          elif expected_sha="$(git rev-parse --verify --quiet --end-of-options "refs/remotes/origin/$ref^{commit}")"; then
-            :
-          else
-            echo 'error: release ref is neither a tag nor an origin branch' >&2
-            exit 1
-          fi
+          # Never use the PR box, its worktrees, Docker daemon or compiler cache.
+          work=$(mktemp -d "$HOME/ci/release.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          git clone --no-checkout --single-branch --branch main --no-tags https://github.com/housegate/rewriter.git "$work/src"
+          cd "$work/src"
+          git fetch --no-tags --no-recurse-submodules origin "refs/tags/$ref:refs/tags/$ref"
+          expected_sha=$(git rev-parse --verify --end-of-options "refs/tags/$ref^{commit}")
           if [[ ! "$expected_sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo 'error: release ref did not resolve to a lowercase 40-hex commit' >&2
             exit 1
           fi
           # Publish only reviewed code: the commit must already be on main.
-          if ! git merge-base --is-ancestor "$expected_sha" refs/remotes/origin/main; then
+          if ! git merge-base --is-ancestor "$4" refs/remotes/origin/main ||
+             ! git merge-base --is-ancestor "$expected_sha" "$4"; then
             echo 'error: release commit is not reachable from origin/main' >&2
             exit 1
           fi
           git checkout --detach --force "$expected_sha"
-          # Keep build/ and the ClickHouse symlink; clean everything else.
-          git clean -fdx -e build -e clickHouse -e contrib
+          # Older tags do not have the pre-provisioned release build entry point.
+          grep -q '^    release-build)' scripts.sh || { echo 'error: tag predates isolated release builds' >&2; exit 1; }
+          git clean -ffdx
           proto_tree_entry="$(
             git ls-tree "$expected_sha" -- third_party/rewriter-proto
           )"
@@ -218,20 +174,10 @@ jobs:
             echo 'error: release does not contain a valid ClickHouse gitlink' >&2
             exit 1
           fi
-          # One persistent ClickHouse checkout per gitlink, created on first
-          # use, so a submodule bump never moves another commit's tree (or a
-          # developer's). Only upstream ClickHouse is ever fetched into it.
           clickhouse_remote=https://github.com/ClickHouse/ClickHouse.git
-          clickhouse_root=$HOME/ci/clickhouse
-          shared_clickhouse=$clickhouse_root/$expected_clickhouse
-          if [ ! -d "$shared_clickhouse/.git" ] || [ -L "$shared_clickhouse" ]; then
-            mkdir -p "$clickhouse_root"
-            rm -rf "$shared_clickhouse"
-            staging="$(mktemp -d "$clickhouse_root/.staging.XXXXXXXX")"
-            git -C "$staging" init -q
-            git -C "$staging" remote add origin "$clickhouse_remote"
-            mv "$staging" "$shared_clickhouse"
-          fi
+          shared_clickhouse=$work/clickhouse
+          git init -q "$shared_clickhouse"
+          git -C "$shared_clickhouse" remote add origin "$clickhouse_remote"
           if [ "$(git -C "$shared_clickhouse" remote get-url origin)" != "$clickhouse_remote" ]; then
             echo 'error: the ClickHouse checkout does not fetch from upstream ClickHouse' >&2
             exit 1
@@ -261,10 +207,9 @@ jobs:
           git -C clickHouse clean -ffdx >/dev/null
           # Each four-argument root spec is path, pinned commit, allowed
           # persistent filesystem boundary, and separately verified gitlinks.
-          # The top-level checkout is verified too: build/ is the only
-          # untracked cache boundary; contrib remains a pinned tracked symlink.
+          # No untracked build output is exempt from verification.
           integrity_roots=(
-            . "$expected_sha" build clickHouse
+            . "$expected_sha" '' clickHouse
             clickHouse "$expected_clickhouse" '' ''
           )
           # Older release tags predate the shared proto submodule. Keep those
@@ -1387,27 +1332,6 @@ jobs:
             exit 1
           fi
 
-          # ClickHouse 26.8 requires Clang >= 21. The release worktree keeps a
-          # persistent CMake cache, so CC/CXX alone cannot move a cache that was
-          # configured with the old Clang 20 toolchain. Invalidate only CMake's
-          # compiler/configuration state when migration is needed; keep the
-          # object cache so historical tags remain practical to rebuild.
-          migrate_release_cache() {
-            local cache=build/CMakeCache.txt
-            local cc='' cxx=''
-            if [ -f "$cache" ]; then
-              cc="$(sed -n 's/^CMAKE_C_COMPILER:[^=]*=//p' "$cache")"
-              cxx="$(sed -n 's/^CMAKE_CXX_COMPILER:[^=]*=//p' "$cache")"
-            fi
-            if [ -f "$cache" ] && \
-               { [ "$cc" != /usr/bin/clang-22 ] || \
-                 [ "$cxx" != /usr/bin/clang++-22 ]; }; then
-              echo "Migrating release CMake cache from $cc / $cxx to Clang 22."
-              rm -f "$cache"
-              rm -rf build/CMakeFiles
-            fi
-          }
-
           require_release_cache_policy() {
             local cache=build/CMakeCache.txt
             local cc cxx arch
@@ -1431,15 +1355,9 @@ jobs:
 
           test -x /usr/bin/clang-22
           test -x /usr/bin/clang++-22
-          migrate_release_cache
-          # The shared compiler cache (utils/ccache.conf) is what lets this
-          # workdir reuse ClickHouse objects compiled in any other checkout.
-          # Counters are informational only; zeroing them never drops entries.
-          ./scripts.sh ccache --zero-stats >/dev/null
-          # rebuild fails when rewriter_tests does not compile or link.
-          CC=/usr/bin/clang-22 CXX=/usr/bin/clang++-22 ./scripts.sh rebuild
-          echo 'Shared ccache statistics for this build:'
-          ./scripts.sh ccache --show-stats
+          export CCACHE_DISABLE=1
+          test ! -e build
+          CC=/usr/bin/clang-22 CXX=/usr/bin/clang++-22 ./scripts.sh release-build
           require_release_cache_policy
           test -x build/tests/rewriter_tests || {
             echo 'error: build/tests/rewriter_tests was not produced' >&2
@@ -1461,9 +1379,25 @@ jobs:
             exit 1
           fi
           ./scripts.sh docker build "$version"
+          # Only an explicit missing manifest permits publication. Auth, transport
+          # and other registry errors must never be treated as a free version.
+          require_unused() {
+            local url=$1 auth=$2 status
+            status=$(printf 'Authorization: Bearer %s\n' "$auth" | curl --silent --show-error --max-time 30 --output "$work/manifest.json" --write-out '%{http_code}' \
+              --header @- --header 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' "$url")
+            if [[ "$status" != 404 ]] || ! jq -e '.errors[0].code == "MANIFEST_UNKNOWN"' "$work/manifest.json" >/dev/null; then
+              echo 'error: image tag exists or registry could not confirm absence' >&2
+              exit 1
+            fi
+          }
+          ghcr_token=$(curl -fsS --max-time 30 'https://ghcr.io/token?service=ghcr.io&scope=repository:housegate/rewriter:pull' | jq -er '.token')
+          require_unused "https://ghcr.io/v2/housegate/rewriter/manifests/$version" "$ghcr_token"
+          gar_token=$(gcloud auth print-access-token)
+          require_unused "https://${REWRITER_IMAGE_REPO%%/*}/v2/${REWRITER_IMAGE_REPO#*/}/manifests/$version" "$gar_token"
+          unset gar_token ghcr_token
           # Save the image under this lock, before any push, so the runner
           # publishes to ghcr.io the same image the private registry gets.
-          # Releases are serialized by the build-box concurrency group, so any
+          # Releases are serialized by the release concurrency group, so any
           # archive already here was left by a run that died before fetching.
           mkdir -p "$(dirname "$image_tar")"
           find "$(dirname "$image_tar")" -maxdepth 1 -type f -name '*.tar' -delete
@@ -1477,11 +1411,11 @@ jobs:
           REMOTE
 
       - name: Fetch the image from the build host
-        # GITHUB_TOKEN must not reach the shared build host, so the image comes
+        # GITHUB_TOKEN must not reach the release build host, so the image comes
         # to the runner instead of the build host pushing to ghcr.io itself.
         env:
-          BUILD_HOST: ${{ secrets.BUILD_HOST }}
-          BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
+          BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
+          BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
         run: |
           set -euo pipefail
           run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -1501,7 +1435,7 @@ jobs:
         id: ghcr
         env:
           VERSION: ${{ steps.ver.outputs.version }}
-          IMAGE_REPOSITORY: ${{ secrets.IMAGE_REPOSITORY }}
+          IMAGE_REPOSITORY: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
           REPOSITORY: ${{ github.repository }}
           ACTOR: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
