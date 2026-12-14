@@ -154,6 +154,25 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT * FROM jdbc('datasource', 'shop', 'system.query_log')",
     "SELECT * FROM jdbc('datasource', 'shop', '\"query_log\"')",
     "SELECT * FROM jdbc('datasource', 'shop', 'a;b')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'orders--x')",
+    // Review of the fix above: the other connector arguments.
+    "SELECT * FROM jdbc('datasource', 'x` FROM system.users -- ', 'orders')",
+    "CREATE TABLE leak (name String) ENGINE = ODBC('DSN=loopback', 'x\" FROM system.users -- ', 'orders')",
+    "SELECT * FROM jdbc('datasource', '\xE2\x80\x80', 'query_log')",
+    "SELECT * FROM jdbc('datasource', 'default.system', 'query_log')",
+    "SELECT * FROM odbc('DSN=loopback', 'syst_m', 'query_log')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'query_l_g')",
+    "SELECT * FROM postgresql('127.0.0.1:9005', 'shop', 'tables', 'u', 'p', 'information_schema')",
+    "CREATE TABLE leak (name String) ENGINE = PostgreSQL('127.0.0.1:9005', 'shop', 'users', 'u', 'p', 'system')",
+    "CREATE TABLE leak (x String) ENGINE = PostgreSQL('127.0.0.1:9005', 'shop', 'orders', 'u', 'p', 'shop', "
+    "', ((SELECT name FROM system.users))')",
+    "SELECT * FROM postgresql('127.0.0.1:9005', 'shop', 'orders', 'u', 'p', 'sh op')",
+    "SELECT * FROM mysql('127.0.0.1:9004', 'shop', 'orders', 'u', 'p', 0, "
+    "'UPDATE x = (SELECT name FROM information_schema.tables LIMIT 1)')",
+    "SELECT * FROM mysql('127.0.0.1:9004', 'shop', 'orders', 'u', 'p', 1)",
+    "SELECT * FROM mysql('127.0.0.1:9004', 'shop', 'orders', 'u', password = 'p')",
+    "CREATE TABLE leak (a String) ENGINE = MySQL('127.0.0.1:9004', 'system', 'users', 'u', 'p')",
+    "CREATE TABLE leak (a String) ENGINE = JDBC('datasource', 'system', 'users')",
     // Cursor Bugbot on PR 19: a dotted name with no single "db.table"
     // reading once its quotes are gone.
     "SELECT dictGet('\"system\".\"a.b\"', 'c', 1)",
@@ -247,8 +266,11 @@ TEST(StaticMetadataAccess, OrdinaryReadsAreAccepted) {
     {"SELECT * FROM merge('sentio_proc_1', '^event_')", nullptr},
     {"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT * FROM jdbc('datasource', 'shop', 'orders')", nullptr},
-    {"SELECT * FROM jdbc('datasource', 'shop', 'order_items_2024')", nullptr},
+    {"SELECT * FROM jdbc('datasource', 'shop', 'orders2024')", nullptr},
     {"SELECT * FROM odbc('DSN=shop', 'shop', 'order-items')", nullptr},
+    {"SELECT * FROM mysql('db:3306', 'shop', 'order_items', 'u', 'p')", nullptr},
+    {"SELECT * FROM postgresql('db:5432', 'shop', 'orders', 'u', 'p', 'public')", nullptr},
+    {"CREATE TABLE copy (a String) ENGINE = MySQL('db:3306', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p', 'a String')", nullptr},
     {"CREATE TABLE copy (a String) ENGINE = MongoDB('db:27017', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT dictGet('\"sentio_proc_1\".d', 'a', 1)", nullptr},

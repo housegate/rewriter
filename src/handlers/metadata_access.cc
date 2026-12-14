@@ -181,23 +181,53 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
   // PostgreSQL listener, a JDBC / ODBC datasource pointing back at it) turns
   // into a (database, table) read; the arities rewriter-go's namespace decoder
   // models (engine.decodeNamespaceFunctionRefDetail).
-  // The table argument must be a plain name: `query('SELECT … FROM
-  // system.query_log')` (or a query string) is sent to the server as written,
-  // whatever database the connection names. Plain means ASCII letters, digits,
-  // `_`, `$` and single `-` only: a query needs a separator between its words,
-  // and a deny list of whitespace and brackets missed the separators SQL also
-  // accepts (`SELECT/**/*/**/FROM/**/system.query_log`, a non-ASCII space), as
-  // well as a dotted `system.query_log` a datasource reads as schema.table.
-  const auto plain_table = [&fn](size_t index) {
-    const auto table = staticName(fn, index);
-    if (!table || table->empty() || table->find("--") != std::string::npos) return false;
-    return std::all_of(table->begin(), table->end(), [](unsigned char c) {
-      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
-             || c == '-';
+  // The database and table arguments must be plain names: `query('SELECT …
+  // FROM system.query_log')` (or a query string) is sent to the server as
+  // written, whatever database the connection names. Plain means ASCII
+  // letters, digits, `_`, `$` and single `-` only: a query needs a separator
+  // between its words, and a deny list of whitespace and brackets missed the
+  // separators SQL also accepts (`SELECT/**/*/**/FROM/**/system.query_log`, a
+  // non-ASCII space). A quote is refused because a connector writes the name
+  // as a quoted identifier whose escaping the datasource's dialect need not
+  // honour (jdbc('dsn', 'x` FROM system.users -- ', 't')); a non-ASCII space
+  // because a datasource may read it as blank, i.e. its default database; a
+  // dot because a datasource may read it as catalog.schema or schema.table.
+  // JDBC and ODBC also pass both names to their column lookups as search
+  // patterns, where `_` matches any character ('syst_m'), so their names may
+  // not hold one.
+  const auto plain_name = [&fn](size_t index, bool allow_underscore) {
+    const auto value = staticName(fn, index);
+    if (!value || value->empty() || value->find("--") != std::string::npos) return false;
+    return std::all_of(value->begin(), value->end(), [allow_underscore](unsigned char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '$' || c == '-'
+             || (c == '_' && allow_underscore);
     });
   };
-  if (name == "mysql" || name == "postgresql")
-    return count < 3 || databaseArgumentMayBeProtected(fn, 1) || !plain_table(2);
+  // Every argument must be a literal or a plain name: a key = value override,
+  // an expression or a trailing SETTINGS is input the checks here cannot see.
+  const auto all_static = [&fn, count] {
+    for (size_t i = 0; i < count; ++i) {
+      if (!staticName(fn, i)) return false;
+    }
+    return true;
+  };
+  const auto plain_target = [&](bool allow_underscore) {
+    return all_static() && !databaseArgumentMayBeProtected(fn, 1) && plain_name(1, allow_underscore)
+           && plain_name(2, allow_underscore);
+  };
+  // mysql(host:port, database, table, user, password) only: the sixth and
+  // seventh arguments (replace_query, on_duplicate_clause) put text the
+  // connector appends verbatim after ON DUPLICATE KEY.
+  if (name == "mysql") return count != 5 || !plain_target(true);
+  // postgresql(host:port, database, table, user, password[, schema]): the
+  // schema, when present, qualifies the table in place of the database, so it
+  // is checked like one; the seventh argument (on_conflict) is SQL the
+  // connector appends verbatim to its INSERT, and is refused.
+  if (name == "postgresql") {
+    if (count != 5 && count != 6) return true;
+    if (!plain_target(true)) return true;
+    return count == 6 && (!plain_name(5, true) || databaseArgumentMayBeProtected(fn, 5));
+  }
   // Any other arity (a URI / DSN form, a query argument such as
   // jdbc('dsn', 'SELECT … FROM system.query_log')) cannot show which database
   // it reads: refused (F-44aeb781be).
@@ -218,7 +248,7 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     return databaseArgumentMayBeProtected(fn, 1);
   }
   if (name == "jdbc" || name == "odbc")
-    return count != 3 || databaseArgumentMayBeProtected(fn, 1) || !plain_table(2);
+    return count != 3 || !plain_target(false);
   return false;
 }
 
