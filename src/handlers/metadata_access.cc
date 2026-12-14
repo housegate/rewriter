@@ -33,6 +33,7 @@
 #include <utility>
 
 #include "handlers/common.h"
+#include "handlers/sql_tokens.h"
 #include "handlers/table_reference.h"
 
 namespace rewriter_handlers {
@@ -113,19 +114,16 @@ size_t argumentCount(const DB::ASTFunction &fn) {
   return fn.arguments ? fn.arguments->children.size() : 0;
 }
 
-// A string literal or a plain identifier argument; nullopt for anything the
-// rewriter cannot read statically (an expression, a parameter, a collection
-// override).
+// A string literal argument; nullopt for anything else. A bare identifier is
+// not read as its own name: the analyzer first resolves it against the
+// query's WITH aliases, so `WITH 'system' AS db SELECT … remote('h', db, 't')`
+// passes the string 'system' (a parameter, an expression or a collection
+// override cannot be read statically either).
 std::optional<std::string> staticName(const DB::ASTFunction &fn, size_t index) {
   if (argumentCount(fn) <= index) return std::nullopt;
   const auto &argument = fn.arguments->children[index];
   if (const auto *literal = argument->as<DB::ASTLiteral>()) {
     if (literal->value.getType() == DB::Field::Types::String) return literal->value.safeGet<std::string>();
-    return std::nullopt;
-  }
-  if (const auto *identifier = argument->as<DB::ASTIdentifier>()) {
-    if (identifier->isParam()) return std::nullopt;
-    return identifier->name();
   }
   return std::nullopt;
 }
@@ -153,7 +151,7 @@ bool qualifiedArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
 
 // Table functions, and the table engines of the same name (an ENGINE clause
 // parses into an ASTFunction too), that read another table by name.
-bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &name) {
+bool tableReaderArgumentsMayReachMetadata(const DB::ASTFunction &fn, const std::string &name) {
   const size_t count = argumentCount(fn);
   if (name == "remote" || name == "remotesecure" || name == "cluster" || name == "clusterallreplicas") {
     // One argument resolves to system.one; a named-collection override or an
@@ -173,8 +171,10 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     if (count <= 1) return true;
     return databaseArgumentMayBeProtected(fn, 0);
   }
-  if (name == "mergetreeindex" || name == "mergetreeprojection" || name == "mergetreetextindex"
-      || name == "mergetreeanalyzeindexes") {
+  // Every mergeTree* table function (mergeTreeIndex, mergeTreeProjection,
+  // mergeTreeAnalyzeIndexes, 26.8's mergeTreeCodecBlockCounts, …) takes
+  // (database, table) first.
+  if (name != "mergetree" && name.starts_with("mergetree")) {
     if (count < 2) return true;
     return databaseArgumentMayBeProtected(fn, 0);
   }
@@ -293,6 +293,27 @@ bool stringLookupMayReachMetadata(const DB::ASTFunction &fn, const std::string &
   return false;
 }
 
+// The names tableReaderArgumentsMayReachMetadata reads, and the TimeSeries /
+// Prometheus readers, which take a "[db.]name" or (database, table) and are
+// refused outright.
+bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &name) {
+  if (name.starts_with("timeseries") || name.starts_with("prometheusquery")) return true;
+  static const std::unordered_set<std::string> readers = {"remote", "remotesecure", "cluster",
+    "clusterallreplicas", "merge", "loop", "distributed", "buffer", "mysql", "postgresql", "mongodb", "jdbc",
+    "odbc"};
+  if (readers.count(name) || (name != "mergetree" && name.starts_with("mergetree"))) {
+    // A trailing `SETTINGS k = v` inside the call is one more argument in the
+    // tree, which ClickHouse strips before reading the positional ones: the
+    // arity checks below would misread it (remote('h', 'query_log', SETTINGS
+    // …) is the two-argument form). Refused.
+    if (fn.arguments) {
+      for (const auto &argument : fn.arguments->children)
+        if (argument && argument->as<DB::ASTSetQuery>()) return true;
+    }
+  }
+  return tableReaderArgumentsMayReachMetadata(fn, name);
+}
+
 bool isMetadataFunction(const DB::ASTFunction &fn) {
   const std::string name = lowerAscii(fn.name);
   // version() reveals the deployment to a static-mode caller, which (unlike a
@@ -316,7 +337,7 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   // clause or a SET statement.
   if (const auto *set = node.as<DB::ASTSetQuery>()) {
     for (const auto &change : set->changes)
-      if (lowerAscii(change.name) == "asterisk_include_virtual_columns") return true;
+      if (sqlBearingSetting(change.name)) return true;
   }
   if (const auto *table = node.as<DB::ASTTableIdentifier>()) {
     if (isProtectedDatabase(table->getTableId().database_name)) return true;
@@ -344,6 +365,22 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   }
   if (const auto *insert = node.as<DB::ASTInsertQuery>()) {
     if (isProtectedDatabase(insert->getDatabase())) return true;
+    // Inline VALUES rows are bytes after the tree, which the Values reader
+    // evaluates as expressions (dictGet(…), (SELECT …), version()). Only
+    // literals are accepted: a row holding any word but NULL / TRUE / FALSE /
+    // NAN / INF, or that does not tokenize, is refused.
+    if (lowerAscii(insert->format) == "values" && insert->hasInlinedData()) {
+      if (!insert->data || insert->end < insert->data) return true;
+      std::vector<DB::Token> tokens;
+      if (!significantTokens(std::string_view(insert->data, static_cast<size_t>(insert->end - insert->data)), tokens))
+        return true;
+      for (const auto &token : tokens) {
+        if (token.type == DB::TokenType::BareWord && !wordIs(token, "null") && !wordIs(token, "true")
+            && !wordIs(token, "false") && !wordIs(token, "nan") && !wordIs(token, "inf"))
+          return true;
+        if (token.type == DB::TokenType::QuotedIdentifier) return true;
+      }
+    }
   }
   if (const auto *show = node.as<DB::ASTShowColumnsQuery>()) {
     if (isProtectedDatabase(show->database)) return true;

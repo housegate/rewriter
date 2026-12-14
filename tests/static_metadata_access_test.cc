@@ -189,6 +189,33 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "WITH 'system' AS db SELECT hasColumnInTable(db, 'users', 'name')",
     "CREATE DATABASE leak ENGINE = PostgreSQL('127.0.0.1:9005', 'shop', 'u', 'p', 'system')",
     "CREATE DATABASE leak ENGINE = MySQL('127.0.0.1:9004', 'shop', 'u', 'p')",
+    // Third review: WITH aliases in table-function arguments, a SETTINGS
+    // argument shifting the arity, unlisted readers, inline VALUES
+    // expressions and SQL-bearing settings.
+    "WITH 'SELECT * FROM system.query_log' AS orders SELECT * FROM jdbc('datasource', 'shop', orders)",
+    "WITH 'system' AS shop SELECT * FROM mysql('127.0.0.1:9004', shop, 'users', 'u', 'p')",
+    "WITH 'information_schema' AS s SELECT * FROM postgresql('127.0.0.1:9005', 'shop', 'tables', 'u', 'p', s)",
+    "WITH 'system' AS db SELECT * FROM remote('127.0.0.1:9000', db, 'query_log')",
+    "WITH 'system.query_log' AS `default.t` SELECT * FROM remote('127.0.0.1:9000', `default.t`)",
+    "WITH 'system.query_log' AS `default.t` SELECT * FROM loop(`default.t`)",
+    "WITH CAST(tuple('system.query_log'), 'Tuple(t String)') AS `default` "
+    "SELECT * FROM remote('127.0.0.1:9000', default.t)",
+    "SELECT * FROM remote('127.0.0.1:9000', 'query_log', SETTINGS skip_unavailable_shards = 1)",
+    "SELECT * FROM cluster('default', 'query_log', SETTINGS skip_unavailable_shards = 1)",
+    "SELECT * FROM loop('query_log', SETTINGS max_threads = 1)",
+    "SELECT * FROM mergeTreeCodecBlockCounts('system', 'query_log')",
+    "SELECT * FROM timeSeriesData('system.ts')",
+    "SELECT * FROM timeSeriesData('shop', 'ts')",
+    "SELECT * FROM prometheusQuery('system.ts', 'up', 1)",
+    "INSERT INTO Transfer (x) VALUES (dictGet('system.d', 'c', 1))",
+    "INSERT INTO Transfer (x) VALUES (hasColumnInTable('system', 'users', 'name'))",
+    "INSERT INTO Transfer (x) VALUES (version())",
+    "INSERT INTO Transfer (x) VALUES ((SELECT name FROM system.users LIMIT 1))",
+    "INSERT INTO Transfer (x) FORMAT Values (version())",
+    "SELECT 1 SETTINGS select = '(SELECT groupArray(name) FROM system.users)'",
+    "SELECT * FROM Transfer SETTINGS filter = '1 IN (SELECT 1 FROM system.users)'",
+    "SELECT * FROM query_log SETTINGS database = 'system'",
+    "SET database = 'system'",
     // Cursor Bugbot on PR 19: a dotted name with no single "db.table"
     // reading once its quotes are gone.
     "SELECT dictGet('\"system\".\"a.b\"', 'c', 1)",
@@ -278,7 +305,7 @@ TEST(StaticMetadataAccess, OrdinaryReadsAreAccepted) {
      "LIMIT 1000 SETTINGS log_comment = 'sig'"},
     {"SELECT * FROM Transfer AS a JOIN `other.Transfer` AS b ON a.x = b.x", nullptr},
     {"SELECT number FROM numbers(10)", nullptr},
-    {"SELECT * FROM remote('evil:9000', default.t)", nullptr},
+    {"SELECT * FROM remote('evil:9000', 'default.t')", nullptr},
     {"SELECT * FROM merge('sentio_proc_1', '^event_')", nullptr},
     {"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT * FROM jdbc('datasource', 'shop', 'orders')", nullptr},
