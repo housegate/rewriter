@@ -7,10 +7,8 @@ name: cut-release
 #   - Y (minor): auto-bumped on the first cut of each UTC day; Z resets to 0.
 #   - Z (patch): auto-bumped on subsequent cuts within the same UTC day.
 #
-# After tagging, this workflow dispatches release.yml for the new tag so the
-# docker image gets built + pushed too. (A tag push made by GITHUB_TOKEN does
-# NOT trigger the `push: tags:['v*']` listener in release.yml; that's a GH
-# safeguard against recursive workflow triggers. Hence the explicit dispatch.)
+# After tagging, this workflow calls release.yml for the new tag so the
+# docker image gets built + pushed after environment approval.
 
 on:
   workflow_dispatch:
@@ -30,23 +28,31 @@ on:
 
 concurrency:
   group: cut-release
+  queue: max
   cancel-in-progress: false
 
 permissions:
-  contents: write   # tag push + release create
-  actions: write    # gh workflow run release.yml
+  contents: read
 
 jobs:
   cut:
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.next.outputs.next }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       TZ: UTC
     steps:
+      - name: Require the exact main branch
+        run: test "$GITHUB_REF" = refs/heads/main
+
       - name: Checkout main with full history
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.sha }}
           fetch-depth: 0
           fetch-tags: true
 
@@ -80,10 +86,10 @@ jobs:
             bump="$BUMP"
             if [ "$bump" = "auto" ]; then
               if [ "$last_date" = "$today" ]; then
-                bump=patch
+                bump='patch'
                 reason="same UTC day as $last → patch bump"
               else
-                bump=minor
+                bump='minor'
                 reason="new UTC day (last cut $last_date) → minor bump"
               fi
             else
@@ -135,18 +141,6 @@ jobs:
             --title "$NEW" \
             --generate-notes
 
-      - name: Trigger release.yml (docker build)
-        if: inputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NEW: ${{ steps.next.outputs.next }}
-        run: |
-          set -euo pipefail
-          gh workflow run release.yml \
-            --ref main \
-            -f ref="$NEW" \
-            -f version="${NEW#v}"
-
       - name: Summary
         env:
           NEW: ${{ steps.next.outputs.next }}
@@ -162,6 +156,30 @@ jobs:
               echo "- Mode: **dry run** (no tag, no release, no downstream build)"
             else
               echo "- Tag + release: https://github.com/${{ github.repository }}/releases/tag/$NEW"
-              echo "- Docker build: release.yml dispatched with \`version=${NEW#v}\`"
+              echo "- Docker build: release.yml requires independent approval"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Reuse the initiating run so environment self-review checks see the human
+  # actor. Dispatching a second run with GITHUB_TOKEN would change the actor.
+  publish:
+    needs: cut
+    if: inputs.dry_run != 'true'
+    permissions:
+      packages: write
+      id-token: write
+    uses: ./.github/workflows/release.yml
+    with:
+      ref: ${{ needs.cut.outputs.tag }}
+    secrets:
+      BUILD_HOST: ${{ secrets.BUILD_HOST }}
+      BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
+      # Explicit mappings are required even for environment-only secrets.
+      # The called job resolves their values after release approval.
+      RELEASE_BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
+      RELEASE_BUILD_HOST_KNOWN_HOSTS: ${{ secrets.RELEASE_BUILD_HOST_KNOWN_HOSTS }}
+      RELEASE_BUILD_HOST_SSH_KEY: ${{ secrets.RELEASE_BUILD_HOST_SSH_KEY }}
+      RELEASE_BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+      RELEASE_IMAGE_REPOSITORY: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
+      RELEASE_TS_AUDIENCE: ${{ secrets.RELEASE_TS_AUDIENCE }}
+      RELEASE_TS_OIDC_CLIENT_ID: ${{ secrets.RELEASE_TS_OIDC_CLIENT_ID }}

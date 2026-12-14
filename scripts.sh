@@ -9,6 +9,7 @@ Usage: $0 <command> [args]
 Commands:
   prepare                   Install build dependencies (auto-detect Linux/macOS).
   build                     Full rebuild (wipes the build/ directory).
+  release-build             Cold build on a pre-provisioned release VM.
   rebuild                   Incremental build (fast, recommended for day-to-day work).
   test                      Build and run unit tests.
   clean                     Remove build/ and restore submodules to their pinned commits.
@@ -181,7 +182,12 @@ build() {
     echo "=========================================="
     START_TIME=$(date +%s)
 
-    prepare
+    local release_args=()
+    if [[ "${1:-}" == release ]]; then
+        release_args=(-DX86_ARCH_LEVEL=2 -DREWRITER_SHARED_CCACHE=OFF -DENABLE_CCACHE=OFF)
+    else
+        prepare
+    fi
     echo ">>> [1/5] Clean previous build directory"
     rm -rf build/
 
@@ -205,6 +211,7 @@ build() {
         )
     fi
     cmake -B build -S . -GNinja \
+      ${release_args[@]+"${release_args[@]}"} \
       -DENABLE_RUST=OFF \
       -DENABLE_TESTS=OFF \
       -DBUILD_TESTING=ON \
@@ -433,7 +440,11 @@ docker_build_image() {
     echo ">>> [2/3] Build Docker image"
     (
       cd docker/bare
-      docker buildx build --platform linux/amd64 . \
+      local flags=()
+      if [[ "${REWRITER_RELEASE_BUILD:-}" == 1 ]]; then
+          flags=(--no-cache --load)
+      fi
+      docker buildx build ${flags[@]+"${flags[@]}"} --platform linux/amd64 . \
           -t "${repo}:${ver}"
     )
 
@@ -471,6 +482,9 @@ case "$cmd" in
         ;;
     build)
         build
+        ;;
+    release-build)
+        build release
         ;;
     rebuild)
         rebuild
