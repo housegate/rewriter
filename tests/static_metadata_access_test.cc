@@ -154,6 +154,16 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT * FROM jdbc('datasource', 'shop', 'system.query_log')",
     "SELECT * FROM jdbc('datasource', 'shop', '\"query_log\"')",
     "SELECT * FROM jdbc('datasource', 'shop', 'a;b')",
+    // Cursor Bugbot on PR 19: a dotted name with no single "db.table"
+    // reading once its quotes are gone.
+    "SELECT dictGet('\"system\".\"a.b\"', 'c', 1)",
+    "SELECT dictGet('system.a.b', 'c', 1)",
+    "SELECT dictGet('.d', 'c', 1)",
+    "SELECT * FROM dictionary('`system`.`a.b`')",
+    "SELECT joinGet('\"system\".\"a.b\"', 'a', 1)",
+    "SELECT * FROM remote('localhost:9000', '\"system\".\"query.log\"')",
+    "SELECT * FROM remote('localhost:9000', '\"system\".\"a.b\"', 'query_log')",
+    "SELECT * FROM cluster('default', 'system.a.b', 'query_log')",
     // F-60f39cd4d0: the SHOW trailing clauses sit outside `children`.
     "SHOW COLUMNS FROM Transfer WHERE name IN (SELECT name FROM system.columns)",
     "SHOW COLUMNS FROM Transfer WHERE field = currentDatabase()",

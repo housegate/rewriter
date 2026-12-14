@@ -75,6 +75,10 @@ bool isProtectedDatabase(std::string database) {
 }
 
 // "db.table" with exactly one dot and both parts non-empty.
+// Unquoting drops the quotes that would show which dot separates the
+// database, so a name with any other dot layout ('"system"."a.b"', '.t',
+// 'a.b.c') has no reading here: callers treat it as possibly protected
+// (unreadableQualified).
 std::optional<std::pair<std::string, std::string>> splitQualified(std::string name) {
   name = unquoteName(std::move(name));
   const auto dot = name.find('.');
@@ -82,6 +86,12 @@ std::optional<std::pair<std::string, std::string>> splitQualified(std::string na
       || name.find('.', dot + 1) != std::string::npos)
     return std::nullopt;
   return std::make_pair(name.substr(0, dot), name.substr(dot + 1));
+}
+
+// A name that carries a dot but is not a plain "db.table": its database
+// cannot be read, so it may be a protected one.
+bool unreadableQualified(const std::string &name) {
+  return unquoteName(name).find('.') != std::string::npos && !splitQualified(name);
 }
 
 size_t argumentCount(const DB::ASTFunction &fn) {
@@ -121,6 +131,7 @@ bool databaseArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
 bool qualifiedArgumentMayBeProtected(const DB::ASTFunction &fn, size_t index) {
   const auto name = staticName(fn, index);
   if (!name) return true;
+  if (unreadableQualified(*name)) return true;
   const auto qualified = splitQualified(*name);
   return qualified && isProtectedDatabase(qualified->first);
 }
@@ -134,7 +145,7 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
     // expression cannot be proven to stay outside the protected databases.
     if (count <= 1) return true;
     const auto second = staticName(fn, 1);
-    if (!second) return true;
+    if (!second || unreadableQualified(*second)) return true;
     if (const auto qualified = splitQualified(*second)) return isProtectedDatabase(qualified->first);
     // A two-argument call needs a qualified db.table; a bare name cannot show
     // which database it addresses.
