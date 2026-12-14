@@ -21,27 +21,26 @@ The request-handling logic lives in protocol-agnostic `RewriterServiceImpl::doRe
 ### Remote build box
 
 - **SSH:** `ssh rewriter-build-box`, an `~/.ssh/config` host alias. The address and port are not in this repository; maintainers get them from the internal build-box runbook (internal design doc `2026-11-06-build-box-and-release-runbook`).
-- **Dev workdir (has build cache):** `~/chen/rewriter-grpc/`
+- **Example dev workdir (use your own dedicated checkout):** `~/work/rewriter-grpc/`
 - **Release CI workdir (used by `.github/workflows/release.yml`):** `~/ci/rewriter/`
 - **Pull-request CI workdir (used by `.github/workflows/ci.yml`):** `~/ci/rewriter-ci/`
-- Other directories like `~/chen/sql-rewriter/` or `~/limengyu/sql-rewriter/` are stale — ignore them.
 
 ### Typical dev loop
 
 ```shell
 # 1. Push local edits to the dev workdir. Exclude heavy dirs so rsync is fast.
-rsync -az --delete \
+rsync -az \
   --exclude='.git' --exclude='build/' --exclude='clickHouse/' \
   --exclude='contrib' --exclude='docs/' \
-  ./ rewriter-build-box:chen/rewriter-grpc/
+  ./ rewriter-build-box:work/rewriter-grpc/
 
 # 2. Incremental build (30s-3min).
 ssh rewriter-build-box \
-  "cd ~/chen/rewriter-grpc && ./scripts.sh rebuild"
+  "cd ~/work/rewriter-grpc && ./scripts.sh rebuild"
 
 # 3. Run tests.
 ssh rewriter-build-box \
-  "cd ~/chen/rewriter-grpc && ctest --test-dir build --output-on-failure"
+  "cd ~/work/rewriter-grpc && ctest --test-dir build --output-on-failure"
 ```
 
 Use `./scripts.sh build` (not `rebuild`) only when `build/` is missing or the build state looks corrupt — full build is ~15-20min. `rebuild` re-runs `cmake` configure on every invocation (~1-3s no-op when nothing changed), so `CMakeLists.txt` edits and `git describe`-derived version stamps are picked up automatically; you don't need to remember to switch commands.
@@ -76,7 +75,7 @@ Don't bump versions by hand. Use the `cut-release` workflow (`Actions → cut-re
 
 ### Shared compiler cache (ClickHouse objects across checkouts)
 
-Every checkout on the build box (one directory per feature, `~/chen/rewriter-grpc/`, and the CI and release workdirs) shares one ccache, so a new directory reuses the ClickHouse objects another checkout already compiled and does not rebuild ClickHouse from scratch. `CMakeLists.txt` sets the compiler launcher to `env CCACHE_CONFIGPATH=<repo>/utils/ccache.conf CCACHE_DEPEND=true ccache`, which ClickHouse's `cmake/ccache.cmake` keeps; `utils/ccache.conf` holds the policy: cache in `~/.cache/rewriter-ccache`, `base_dir = $HOME` (absolute paths become relative, so the path of the checkout does not enter the key), `hash_dir = false` (safe because ClickHouse compiles with `-fdebug-compilation-dir=.` and `-ffile-prefix-map`), `compiler_check = content`, `max_size = 25G`. Checkouts must live under `$HOME` to share entries. Entries are per compiler configuration: CI and release pin `X86_ARCH_LEVEL=2`, while a fresh configure defaults to 3, so a dev tree reuses CI's objects only when configured with `-DX86_ARCH_LEVEL=2` (each level keeps its own ~3 GB of entries).
+Every checkout on the build box (one directory per feature, `~/work/rewriter-grpc/`, and the CI and release workdirs) shares one ccache, so a new directory reuses the ClickHouse objects another checkout already compiled and does not rebuild ClickHouse from scratch. `CMakeLists.txt` sets the compiler launcher to `env CCACHE_CONFIGPATH=<repo>/utils/ccache.conf CCACHE_DEPEND=true ccache`, which ClickHouse's `cmake/ccache.cmake` keeps; `utils/ccache.conf` holds the policy: cache in `~/.cache/rewriter-ccache`, `base_dir = $HOME` (absolute paths become relative, so the path of the checkout does not enter the key), `hash_dir = false` (safe because ClickHouse compiles with `-fdebug-compilation-dir=.` and `-ffile-prefix-map`), `compiler_check = content`, `max_size = 25G`. Checkouts must live under `$HOME` to share entries. Entries are per compiler configuration: CI and release pin `X86_ARCH_LEVEL=2`, while a fresh configure defaults to 3, so a dev tree reuses CI's objects only when configured with `-DX86_ARCH_LEVEL=2` (each level keeps its own ~3 GB of entries).
 
 There is no hand-maintained cache key: ccache hashes each translation unit's compiler binary, relativized command line, and source plus header contents, so a ClickHouse bump, a patch change, a compiler upgrade, or a flag change misses automatically and the next build repopulates the cache. Inspect it with `./scripts.sh ccache` (`-s` stats, `-z` zero, `-p` effective config); plain `ccache -s` reads the host default cache instead. CI and release print the stats after each build. Opt out with `-DREWRITER_SHARED_CCACHE=OFF` or an explicit `-DCMAKE_CXX_COMPILER_LAUNCHER=...`; `CCACHE_*` environment variables override the file.
 

@@ -352,6 +352,19 @@ TEST(ParseBounds, OptimizeRefusesDeepSql) {
   EXPECT_EQ(resp.sql_after_optimize(), req.sql());
 }
 
+TEST(ParseBounds, MaterializeRefusesOversizedInputBeforeParsing) {
+  ScopedEnv env("REWRITER_MAX_SQL_BYTES", "1024");
+  RewriterServiceImpl service;
+  rewriter::MaterializeSQLRequest req;
+  req.set_sql(std::string(1025, 'x'));
+  rewriter::MaterializeSQLResponse resp;
+  service.doMaterializeSQL(&req, &resp);
+  EXPECT_EQ(resp.code(), rewriter::MaterializeCode::MaterializeInvalidRequest);
+  EXPECT_EQ(resp.sql(), req.sql());
+  EXPECT_EQ(resp.sql_after_materialization(), req.sql());
+  EXPECT_EQ(resp.replacements_size(), 0);
+}
+
 TEST(ParseBounds, MaterializeRefusesDeepSql) {
   rewriter::MaterializeSQLRequest req;
   req.set_sql("SELECT 1" + repeat("+1", 200000));

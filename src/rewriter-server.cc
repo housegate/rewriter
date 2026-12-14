@@ -616,6 +616,7 @@ void RewriterServiceImpl::doRewriteErrorMessage(
     }
   } _access_log{sql_id, response, withheld, t0, sql_len, err_len};
 
+  response->Clear();
   if (request->error_message().empty()) {
     response->set_message("Error message is empty");
     response->set_code(rewriter::Success);
@@ -631,6 +632,13 @@ void RewriterServiceImpl::doRewriteErrorMessage(
     response->set_code(rewriter::Success);
   };
 
+  // Never try to match secret fragments against ClickHouse quoting or
+  // truncation. A request carrying redaction literals is always withheld.
+  if (request->redacted_literals_size() != 0 || request->sql().find_first_not_of(" \t\n\r\v\f") == std::string::npos
+      || (request->refuse_metadata_access() && !request->has_executed_sql())
+      || (request->has_executed_sql() && request->executed_sql().find_first_not_of(" \t\n\r\v\f") == std::string::npos)) {
+    return withhold("unsafe execution context");
+  }
   const size_t max_error_bytes = rewriter_limits::maxErrorMessageBytes();
   if (sqlExceedsLimit(request->sql(), request->options())
       || (max_error_bytes != 0 && err_len > max_error_bytes)) {
@@ -653,6 +661,7 @@ void RewriterServiceImpl::doRewriteErrorMessage(
   // physical DB at large is unambiguous here.
   RewriteSQLRequest rewrite_req;
   rewrite_req.set_sql(request->sql());
+  rewrite_req.set_refuse_metadata_access(request->refuse_metadata_access());
   *rewrite_req.mutable_options() = request->options();
   RewriteSQLResponse rewrite_resp;
   doRewrite(&rewrite_req, &rewrite_resp);
@@ -672,7 +681,10 @@ void RewriterServiceImpl::doRewriteErrorMessage(
   };
   std::string err = request->error_message();
 
-  const std::string &rewritten_sql = rewrite_resp.sql_after_rewrite();
+  if (request->has_executed_sql() && request->executed_sql() != rewrite_resp.sql_after_rewrite())
+    return withhold("execution context mismatch");
+  const std::string &rewritten_sql = request->has_executed_sql()
+    ? request->executed_sql() : rewrite_resp.sql_after_rewrite();
   const std::string &original_sql = request->sql();
   if (!rewritten_sql.empty() && rewritten_sql != original_sql) {
     // Remap byte-position references ("failed at position N") FIRST, while
@@ -746,6 +758,7 @@ void RewriterServiceImpl::doRewriteErrorMessage(
     if (found) return withhold("physical name remained");
   }
 
+  response->set_execution_context_applied(request->has_executed_sql());
   response->set_error_after_rewrite(err);
   response->set_message("success");
   response->set_code(rewriter::Success);
@@ -833,7 +846,18 @@ grpc::Status RewriterServiceImpl::Optimize(
 }
 
 void RewriterServiceImpl::doMaterializeSQL(
-  const MaterializeSQLRequest *request, MaterializeSQLResponse *response) {
+  const MaterializeSQLRequest *request, MaterializeSQLResponse *response,
+  std::function<bool()> cancelled) {
+  response->Clear();
+  const size_t limit = rewriter_limits::maxRequestSqlBytes();
+  if ((limit && request->sql().size() > limit) || (cancelled && cancelled())) {
+    response->set_code(rewriter::MaterializeCode::MaterializeInvalidRequest);
+    response->set_sql(request->sql());
+    response->set_sql_after_materialization(request->sql());
+    response->set_materializer_profile_id(rewriter_handlers::kDefaultMaterializationProfileId);
+    response->set_message("materialization cancelled or input too large");
+    return;
+  }
   const std::string sql_id = shortSqlHash(request->sql());
   const auto t0 = std::chrono::steady_clock::now();
 
@@ -853,14 +877,14 @@ void RewriterServiceImpl::doMaterializeSQL(
     }
   } _access_log{sql_id, response, t0, request->sql().size()};
 
-  rewriter_handlers::materialize(request, response);
+  rewriter_handlers::materialize(request, response, cancelled);
 }
 
 grpc::Status RewriterServiceImpl::MaterializeSQL(
-  ServerContext * /*context*/,
+  ServerContext *context,
   const MaterializeSQLRequest *request,
   MaterializeSQLResponse *response) {
-  doMaterializeSQL(request, response);
+  doMaterializeSQL(request, response, [context] { return context && context->IsCancelled(); });
   return grpc::Status::OK;
 }
 

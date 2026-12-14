@@ -65,7 +65,8 @@ public:
   // synthesize a Status::OK. No failure paths — errors are reported inside
   // `response` via the `RewriteCode` / `OptimizeCode` / `MaterializeCode` field.
   void doMaterializeSQL(
-    const MaterializeSQLRequest *request, MaterializeSQLResponse *response);
+    const MaterializeSQLRequest *request, MaterializeSQLResponse *response,
+    std::function<bool()> cancelled = {});
   void doRewrite(
     const RewriteSQLRequest *request, RewriteSQLResponse *response);
   // `cancelled`, when set, reports that the caller gave up; the error text is
