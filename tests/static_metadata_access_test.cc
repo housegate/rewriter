@@ -143,6 +143,17 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT * FROM mysql('127.0.0.1:9004', 'shop', query('SELECT * FROM system.query_log'), 'u', 'p')",
     "SELECT * FROM postgresql('127.0.0.1:9005', 'shop', query('SELECT * FROM system.query_log'), 'u', 'p')",
     "SELECT * FROM jdbc('datasource', 'shop', 'SELECT * FROM system.query_log')",
+    // Cursor Bugbot on PR 19: a query whose words are separated by comments
+    // (or anything but ASCII whitespace) passed the old deny list.
+    "SELECT * FROM jdbc('datasource', 'shop', 'SELECT/**/*/**/FROM/**/system.query_log')",
+    "SELECT * FROM odbc('DSN=loopback', 'shop', 'SELECT/**/name/**/FROM/**/system.users')",
+    "SELECT * FROM mysql('127.0.0.1:9004', 'shop', 'SELECT/**/1/**/FROM/**/system.one', 'u', 'p')",
+    "SELECT * FROM postgresql('127.0.0.1:9005', 'shop', 'SELECT/**/1/**/FROM/**/system.one', 'u', 'p')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'SELECT\xC2\xA0*\xC2\xA0" "FROM\xC2\xA0system.query_log')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'SELECT--x\n* FROM system.query_log')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'system.query_log')",
+    "SELECT * FROM jdbc('datasource', 'shop', '\"query_log\"')",
+    "SELECT * FROM jdbc('datasource', 'shop', 'a;b')",
     // F-60f39cd4d0: the SHOW trailing clauses sit outside `children`.
     "SHOW COLUMNS FROM Transfer WHERE name IN (SELECT name FROM system.columns)",
     "SHOW COLUMNS FROM Transfer WHERE field = currentDatabase()",
@@ -226,6 +237,8 @@ TEST(StaticMetadataAccess, OrdinaryReadsAreAccepted) {
     {"SELECT * FROM merge('sentio_proc_1', '^event_')", nullptr},
     {"SELECT * FROM mysql('db:3306', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT * FROM jdbc('datasource', 'shop', 'orders')", nullptr},
+    {"SELECT * FROM jdbc('datasource', 'shop', 'order_items_2024')", nullptr},
+    {"SELECT * FROM odbc('DSN=shop', 'shop', 'order-items')", nullptr},
     {"SELECT * FROM mongodb('db:27017', 'shop', 'orders', 'u', 'p', 'a String')", nullptr},
     {"CREATE TABLE copy (a String) ENGINE = MongoDB('db:27017', 'shop', 'orders', 'u', 'p')", nullptr},
     {"SELECT dictGet('\"sentio_proc_1\".d', 'a', 1)", nullptr},

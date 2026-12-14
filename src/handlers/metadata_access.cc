@@ -172,10 +172,18 @@ bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &n
   // models (engine.decodeNamespaceFunctionRefDetail).
   // The table argument must be a plain name: `query('SELECT … FROM
   // system.query_log')` (or a query string) is sent to the server as written,
-  // whatever database the connection names.
+  // whatever database the connection names. Plain means ASCII letters, digits,
+  // `_`, `$` and single `-` only: a query needs a separator between its words,
+  // and a deny list of whitespace and brackets missed the separators SQL also
+  // accepts (`SELECT/**/*/**/FROM/**/system.query_log`, a non-ASCII space), as
+  // well as a dotted `system.query_log` a datasource reads as schema.table.
   const auto plain_table = [&fn](size_t index) {
     const auto table = staticName(fn, index);
-    return table && !table->empty() && table->find_first_of(" \t\n\r\f\v()") == std::string::npos;
+    if (!table || table->empty() || table->find("--") != std::string::npos) return false;
+    return std::all_of(table->begin(), table->end(), [](unsigned char c) {
+      return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$'
+             || c == '-';
+    });
   };
   if (name == "mysql" || name == "postgresql")
     return count < 3 || databaseArgumentMayBeProtected(fn, 1) || !plain_table(2);
