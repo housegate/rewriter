@@ -46,16 +46,18 @@ jobs:
     if: github.repository == 'housegate/rewriter' && github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'
     environment: release
     runs-on: ubuntu-latest
-    # 120s lock wait + the 85-minute critical section, then the image copy
+    # 90-minute lock wait + the 85-minute critical section, then the image copy
     # from the build host and the ghcr.io push.
-    timeout-minutes: 100
+    timeout-minutes: 195
     # id-token: write lets the tailnet step mint a GitHub OIDC token; it is
     # exchanged for an ephemeral tailnet node and reaches no other service.
     permissions:
       packages: write
       id-token: write
+    # Waiting for environment approval must never reserve the CI queue.
+    # After approval, the shared host lock serializes builds across both queues.
     concurrency:
-      group: build-box
+      group: rewriter-release
       queue: max
       cancel-in-progress: false
     steps:
@@ -138,8 +140,8 @@ jobs:
           image_tar=$HOME/ci/rewriter-release-images/$4.tar
 
           lock_path=$HOME/ci/rewriter-build-box.lock
-          echo 'Waiting up to 120s for the defensive build-host lock.'
-          if ! flock --exclusive --wait 120 --close "$lock_path" \
+          echo 'Waiting up to 90 minutes for the shared build-host lock.'
+          if ! flock --exclusive --wait 5400 --close "$lock_path" \
             timeout --signal=TERM --kill-after=30s 85m \
             bash -s -- "$ref" "$version" "$image_tar" "$5" <<'CRITICAL'
           set -euo pipefail
@@ -150,6 +152,7 @@ jobs:
           # Share the host and lock with CI, but never reuse its checkout or compiler cache.
           work=$(mktemp -d "$HOME/ci/release.XXXXXXXX")
           trap 'rm -rf "$work"' EXIT
+          # The repository is public. No CI checkout or GitHub token is needed.
           git clone --no-checkout --single-branch --branch main --no-tags https://github.com/housegate/rewriter.git "$work/src"
           cd "$work/src"
           git fetch --no-tags --no-recurse-submodules origin "refs/tags/$ref:refs/tags/$ref"
@@ -1421,7 +1424,7 @@ jobs:
           unset gar_token ghcr_token
           # Save the image under this lock, before any push, so the runner
           # publishes to ghcr.io the same image the private registry gets.
-          # Releases are serialized by the build-box concurrency group, so any
+          # Releases are serialized by the rewriter-release concurrency group, so any
           # archive already here was left by a run that died before fetching.
           mkdir -p "$(dirname "$image_tar")"
           find "$(dirname "$image_tar")" -maxdepth 1 -type f -name '*.tar' -delete

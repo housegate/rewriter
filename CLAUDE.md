@@ -358,17 +358,19 @@ Secrets `TS_OIDC_CLIENT_ID` and `TS_AUDIENCE` name the federated identity;
 `BUILD_HOST`, `BUILD_HOST_USER`, `BUILD_HOST_SSH_KEY` and
 `BUILD_HOST_KNOWN_HOSTS` name the host as before.
 
-PR and release jobs share the `build-box` queue, host lock, Unix account,
-tailnet route and Docker daemon. Keep the protected `release` environment
-restricted to main with independent review and no bypass. Configure
+CI uses the `build-box` queue and releases use `rewriter-release` so that
+pending approvals do not hold up CI. Both jobs wait up to 90 minutes for
+the same host lock, then run for at most 85 minutes under that lock.
+They share a Unix account, tailnet route and Docker daemon.
+Keep the protected `release` environment restricted to main with independent review and no bypass. Configure
 `RELEASE_IMAGE_REPOSITORY` only there. The host needs Clang 22, build
 dependencies, jq, Docker Buildx, gcloud on PATH and the scoped registry helper.
 Release builds use a fresh checkout and disable compiler and Docker build
 caches. Only tags containing the cold `release-build` command can ship.
 Never retry a partial publish by overwriting an existing version.
 
-The queue and lock prevent concurrent builds. They cannot protect release
-artifacts or host registry credentials from code running as the same user.
+The host lock serializes builds across the two queues. It cannot protect
+release artifacts or registry credentials from code running as the same user.
 
 This is a trusted same-repository lane. A repository writer can make PR code
 and its CMake graph execute on the persistent private host, so repository write

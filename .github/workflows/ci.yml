@@ -17,7 +17,8 @@ jobs:
       github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Allow a running release to finish (90m lock wait), then up to 85m for CI.
+    timeout-minutes: 185
     # id-token: write lets the tailnet step below mint a GitHub OIDC token.
     # GitHub never issues one to a fork pull request, a second barrier behind
     # the same-repository condition above.
@@ -125,8 +126,8 @@ jobs:
           esac
 
           lock_path=$HOME/ci/rewriter-build-box.lock
-          echo 'Waiting up to 120s for the defensive build-host lock.'
-          if ! flock --exclusive --wait 120 --close "$lock_path" \
+          echo 'Waiting up to 90 minutes for the shared build-host lock.'
+          if ! flock --exclusive --wait 5400 --close "$lock_path" \
             timeout --signal=TERM --kill-after=30s 85m \
             bash -s -- "$event_name" "$expected_sha" <<'CRITICAL'
           set -euo pipefail
@@ -146,7 +147,7 @@ jobs:
             exit 1
           fi
           if [ "$(git remote get-url origin)" != git@github.com:housegate/rewriter.git ]; then
-            echo 'error: build-host origin is not the authenticated private repository' >&2
+            echo 'error: CI checkout does not use the expected SSH origin' >&2
             exit 1
           fi
           if [ -n "$(git for-each-ref --format='%(refname)' refs/replace/)" ] || \
