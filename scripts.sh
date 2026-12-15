@@ -9,7 +9,7 @@ Usage: $0 <command> [args]
 Commands:
   prepare                   Install build dependencies (auto-detect Linux/macOS).
   build                     Full rebuild (wipes the build/ directory).
-  release-build             Cold build on a pre-provisioned release VM.
+  release-build             Cold build on the pre-provisioned build box.
   rebuild                   Incremental build (fast, recommended for day-to-day work).
   test                      Build and run unit tests.
   clean                     Remove build/ and restore submodules to their pinned commits.
