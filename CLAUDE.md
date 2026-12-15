@@ -22,7 +22,7 @@ The request-handling logic lives in protocol-agnostic `RewriterServiceImpl::doRe
 
 - **SSH:** `ssh rewriter-build-box`, an `~/.ssh/config` host alias. The address and port are not in this repository; maintainers get them from the internal build-box runbook (internal design doc `2026-11-06-build-box-and-release-runbook`).
 - **Example dev workdir (use your own dedicated checkout):** `~/work/rewriter-grpc/`
-- **Release builds:** fresh checkout on a separate release VM. Never run them on this box.
+- **Release builds:** fresh temporary checkout on the same build box, after release approval.
 - **Pull-request CI workdir (used by `.github/workflows/ci.yml`):** `~/ci/rewriter-ci/`
 
 ### Typical dev loop
@@ -75,7 +75,7 @@ Don't bump versions by hand. Use the `cut-release` workflow (`Actions → cut-re
 
 ### Shared compiler cache (ClickHouse objects across checkouts)
 
-Every checkout on the build box (one directory per feature, `~/work/rewriter-grpc/`, and the CI workdir) shares one ccache, so a new directory reuses the ClickHouse objects another checkout already compiled and does not rebuild ClickHouse from scratch. `CMakeLists.txt` sets the compiler launcher to `env CCACHE_CONFIGPATH=<repo>/utils/ccache.conf CCACHE_DEPEND=true ccache`, which ClickHouse's `cmake/ccache.cmake` keeps; `utils/ccache.conf` holds the policy: cache in `~/.cache/rewriter-ccache`, `base_dir = $HOME` (absolute paths become relative, so the path of the checkout does not enter the key), `hash_dir = false` (safe because ClickHouse compiles with `-fdebug-compilation-dir=.` and `-ffile-prefix-map`), `compiler_check = content`, `max_size = 25G`. Checkouts must live under `$HOME` to share entries. Entries are per compiler configuration: CI pins `X86_ARCH_LEVEL=2`, while a fresh configure defaults to 3, so a dev tree reuses CI's objects only when configured with `-DX86_ARCH_LEVEL=2` (each level keeps its own ~3 GB of entries).
+Every development and PR checkout on the build box (one directory per feature, `~/work/rewriter-grpc/`, and the CI workdir) shares one ccache, so a new directory reuses the ClickHouse objects another checkout already compiled and does not rebuild ClickHouse from scratch. `CMakeLists.txt` sets the compiler launcher to `env CCACHE_CONFIGPATH=<repo>/utils/ccache.conf CCACHE_DEPEND=true ccache`, which ClickHouse's `cmake/ccache.cmake` keeps; `utils/ccache.conf` holds the policy: cache in `~/.cache/rewriter-ccache`, `base_dir = $HOME` (absolute paths become relative, so the path of the checkout does not enter the key), `hash_dir = false` (safe because ClickHouse compiles with `-fdebug-compilation-dir=.` and `-ffile-prefix-map`), `compiler_check = content`, `max_size = 25G`. Checkouts must live under `$HOME` to share entries. Entries are per compiler configuration: CI pins `X86_ARCH_LEVEL=2`, while a fresh configure defaults to 3, so a dev tree reuses CI's objects only when configured with `-DX86_ARCH_LEVEL=2` (each level keeps its own ~3 GB of entries).
 
 There is no hand-maintained cache key: ccache hashes each translation unit's compiler binary, relativized command line, and source plus header contents, so a ClickHouse bump, a patch change, a compiler upgrade, or a flag change misses automatically and the next build repopulates the cache. Inspect it with `./scripts.sh ccache` (`-s` stats, `-z` zero, `-p` effective config); plain `ccache -s` reads the host default cache instead. CI prints the stats after each build. Opt out with `-DREWRITER_SHARED_CCACHE=OFF` or an explicit `-DCMAKE_CXX_COMPILER_LAUNCHER=...`; `CCACHE_*` environment variables override the file.
 
@@ -358,19 +358,17 @@ Secrets `TS_OIDC_CLIENT_ID` and `TS_AUDIENCE` name the federated identity;
 `BUILD_HOST`, `BUILD_HOST_USER`, `BUILD_HOST_SSH_KEY` and
 `BUILD_HOST_KNOWN_HOSTS` name the host as before.
 
-PR builds serialize on the CI box under `~/ci/rewriter-ci`. Never grant
-this host registry write access. Release builds require a separate VM,
-Unix account, Docker daemon, private network identity, and SSH key.
-Configure the protected `release` environment for main only with required
-independent review and no bypass. Set `RELEASE_BUILD_HOST`,
-`RELEASE_BUILD_HOST_USER`, `RELEASE_BUILD_HOST_SSH_KEY`,
-`RELEASE_BUILD_HOST_KNOWN_HOSTS`, `RELEASE_IMAGE_REPOSITORY`,
-`RELEASE_TS_OIDC_CLIENT_ID`, and `RELEASE_TS_AUDIENCE` only there.
-Restrict the federated identity to the release environment and
-`tag:rewriter-release` to the release SSH endpoint. Provision Clang 22,
-build dependencies, jq, Docker Buildx gcloud on PATH and the scoped registry helper
-before use. Only tags containing the cold `release-build` command can ship.
+PR and release jobs share the `build-box` queue, host lock, Unix account,
+tailnet route and Docker daemon. Keep the protected `release` environment
+restricted to main with independent review and no bypass. Configure
+`RELEASE_IMAGE_REPOSITORY` only there. The host needs Clang 22, build
+dependencies, jq, Docker Buildx, gcloud on PATH and the scoped registry helper.
+Release builds use a fresh checkout and disable compiler and Docker build
+caches. Only tags containing the cold `release-build` command can ship.
 Never retry a partial publish by overwriting an existing version.
+
+The queue and lock prevent concurrent builds. They cannot protect release
+artifacts or host registry credentials from code running as the same user.
 
 This is a trusted same-repository lane. A repository writer can make PR code
 and its CMake graph execute on the persistent private host, so repository write

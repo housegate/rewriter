@@ -171,15 +171,12 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       ref: ${{ needs.cut.outputs.tag }}
+    # Explicitly map only the shared connection and the environment image destination.
     secrets:
       BUILD_HOST: ${{ secrets.BUILD_HOST }}
       BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
-      # Explicit mappings are required even for environment-only secrets.
-      # The called job resolves their values after release approval.
-      RELEASE_BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
-      RELEASE_BUILD_HOST_KNOWN_HOSTS: ${{ secrets.RELEASE_BUILD_HOST_KNOWN_HOSTS }}
-      RELEASE_BUILD_HOST_SSH_KEY: ${{ secrets.RELEASE_BUILD_HOST_SSH_KEY }}
-      RELEASE_BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+      BUILD_HOST_KNOWN_HOSTS: ${{ secrets.BUILD_HOST_KNOWN_HOSTS }}
+      BUILD_HOST_SSH_KEY: ${{ secrets.BUILD_HOST_SSH_KEY }}
+      TS_AUDIENCE: ${{ secrets.TS_AUDIENCE }}
+      TS_OIDC_CLIENT_ID: ${{ secrets.TS_OIDC_CLIENT_ID }}
       RELEASE_IMAGE_REPOSITORY: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
-      RELEASE_TS_AUDIENCE: ${{ secrets.RELEASE_TS_AUDIENCE }}
-      RELEASE_TS_OIDC_CLIENT_ID: ${{ secrets.RELEASE_TS_OIDC_CLIENT_ID }}

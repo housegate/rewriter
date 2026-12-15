@@ -9,26 +9,22 @@ on:
       version:
         required: false
         type: string
-    # Allowlist the names required by workflow_call. Provision RELEASE_* only
-    # in the protected job environment, never at repository or org scope.
+    # The build-box connection matches CI. The image destination stays
+    # in the protected release environment.
     secrets:
       BUILD_HOST:
         required: true
       BUILD_HOST_USER:
         required: true
-      RELEASE_BUILD_HOST:
+      BUILD_HOST_KNOWN_HOSTS:
         required: true
-      RELEASE_BUILD_HOST_KNOWN_HOSTS:
+      BUILD_HOST_SSH_KEY:
         required: true
-      RELEASE_BUILD_HOST_SSH_KEY:
+      TS_AUDIENCE:
         required: true
-      RELEASE_BUILD_HOST_USER:
+      TS_OIDC_CLIENT_ID:
         required: true
       RELEASE_IMAGE_REPOSITORY:
-        required: true
-      RELEASE_TS_AUDIENCE:
-        required: true
-      RELEASE_TS_OIDC_CLIENT_ID:
         required: true
   workflow_dispatch:
     inputs:
@@ -59,7 +55,7 @@ jobs:
       packages: write
       id-token: write
     concurrency:
-      group: rewriter-release
+      group: build-box
       queue: max
       cancel-in-progress: false
     steps:
@@ -68,35 +64,32 @@ jobs:
         env:
           REF: ${{ inputs.ref }}
           VERSION: ${{ inputs.version }}
-          HOST: ${{ secrets.RELEASE_BUILD_HOST }}
-          HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
-          CI_HOST: ${{ secrets.BUILD_HOST }}
-          CI_USER: ${{ secrets.BUILD_HOST_USER }}
+          HOST: ${{ secrets.BUILD_HOST }}
+          HOST_USER: ${{ secrets.BUILD_HOST_USER }}
           IMAGE: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
         run: |
           set -euo pipefail
           test "$GITHUB_REF" = refs/heads/main
-          : "${CI_HOST:?missing CI host comparison}" "${CI_USER:?missing CI user comparison}"
-          [[ "$REF" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && ${#REF} -le 129 ]]
-          [[ -z "$VERSION" || "$VERSION" == "${REF#v}" ]]
-          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && "$HOST" != "$CI_HOST" ]]
-          [[ "$HOST_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$HOST_USER" != "$CI_USER" ]]
-          [[ "$IMAGE" =~ ^[a-z0-9-]+-docker[.]pkg[.]dev/[a-z0-9._/-]+$ ]]
+          [[ "$REF" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ && ${#REF} -le 129 ]] || exit 1
+          [[ -z "$VERSION" || "$VERSION" == "${REF#v}" ]] || exit 1
+          [[ "$HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || exit 1
+          [[ "$HOST_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || exit 1
+          [[ "$IMAGE" =~ ^[a-z0-9-]+-docker[.]pkg[.]dev/[a-z0-9._/-]+$ ]] || exit 1
           printf 'ref=%s\nversion=%s\n' "$REF" "${REF#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Join the release-only tailnet route
+      - name: Join the build-box tailnet route
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4.4.0
         with:
-          oauth-client-id: ${{ secrets.RELEASE_TS_OIDC_CLIENT_ID }}
-          audience: ${{ secrets.RELEASE_TS_AUDIENCE }}
-          tags: tag:rewriter-release
+          oauth-client-id: ${{ secrets.TS_OIDC_CLIENT_ID }}
+          audience: ${{ secrets.TS_AUDIENCE }}
+          tags: tag:rewriter-ci
           args: --accept-dns=false
           use-cache: 'false'
 
       - name: Configure SSH
         env:
-          SSH_KEY: ${{ secrets.RELEASE_BUILD_HOST_SSH_KEY }}
-          KNOWN_HOSTS: ${{ secrets.RELEASE_BUILD_HOST_KNOWN_HOSTS }}
+          SSH_KEY: ${{ secrets.BUILD_HOST_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.BUILD_HOST_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
           : "${SSH_KEY:?release SSH key required}" "${KNOWN_HOSTS:?pinned release host keys required}"
@@ -112,8 +105,8 @@ jobs:
         env:
           REF: ${{ steps.ver.outputs.ref }}
           VERSION: ${{ steps.ver.outputs.version }}
-          BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
-          BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+          BUILD_HOST: ${{ secrets.BUILD_HOST }}
+          BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
           IMAGE_REPOSITORY: ${{ secrets.RELEASE_IMAGE_REPOSITORY }}
         run: |
           set -euo pipefail
@@ -154,7 +147,7 @@ jobs:
           ref=$1
           version=$2
           image_tar=$3
-          # Never use the PR box, its worktrees, Docker daemon or compiler cache.
+          # Share the host and lock with CI, but never reuse its checkout or compiler cache.
           work=$(mktemp -d "$HOME/ci/release.XXXXXXXX")
           trap 'rm -rf "$work"' EXIT
           git clone --no-checkout --single-branch --branch main --no-tags https://github.com/housegate/rewriter.git "$work/src"
@@ -173,7 +166,7 @@ jobs:
           fi
           git checkout --detach --force "$expected_sha"
           # Older tags do not have the pre-provisioned release build entry point.
-          grep -q '^    release-build)' scripts.sh || { echo 'error: tag predates isolated release builds' >&2; exit 1; }
+          grep -q '^    release-build)' scripts.sh || { echo 'error: tag predates the cold release build command' >&2; exit 1; }
           git clean -ffdx
           proto_tree_entry="$(
             git ls-tree "$expected_sha" -- third_party/rewriter-proto
@@ -1428,7 +1421,7 @@ jobs:
           unset gar_token ghcr_token
           # Save the image under this lock, before any push, so the runner
           # publishes to ghcr.io the same image the private registry gets.
-          # Releases are serialized by the release concurrency group, so any
+          # Releases are serialized by the build-box concurrency group, so any
           # archive already here was left by a run that died before fetching.
           mkdir -p "$(dirname "$image_tar")"
           find "$(dirname "$image_tar")" -maxdepth 1 -type f -name '*.tar' -delete
@@ -1445,8 +1438,8 @@ jobs:
         # GITHUB_TOKEN must not reach the release build host, so the image comes
         # to the runner instead of the build host pushing to ghcr.io itself.
         env:
-          BUILD_HOST: ${{ secrets.RELEASE_BUILD_HOST }}
-          BUILD_HOST_USER: ${{ secrets.RELEASE_BUILD_HOST_USER }}
+          BUILD_HOST: ${{ secrets.BUILD_HOST }}
+          BUILD_HOST_USER: ${{ secrets.BUILD_HOST_USER }}
         run: |
           set -euo pipefail
           run_key="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
