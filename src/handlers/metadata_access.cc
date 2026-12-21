@@ -25,6 +25,7 @@
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTUseQuery.h>
+#include <Parsers/ASTViewTargets.h>
 
 #include <algorithm>
 #include <cctype>
@@ -336,11 +337,26 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   // appearing in the tree (F-44aeb781be). Refused at any value, in a SETTINGS
   // clause or a SET statement.
   if (const auto *set = node.as<DB::ASTSetQuery>()) {
-    for (const auto &change : set->changes)
+    for (const auto &change : set->changes) {
       if (sqlBearingSetting(change.name)) return true;
+      // The old analyzer resolves an IN operand against the WITH aliases by
+      // name, so `WITH system.users AS u SELECT x IN u` reads the table. The
+      // switch is refused unless its value keeps the new analyzer on.
+      const std::string setting = lowerAscii(change.name);
+      if (setting == "enable_analyzer" || setting == "allow_experimental_analyzer") {
+        const bool on = (change.value.getType() == DB::Field::Types::UInt64 && change.value.safeGet<UInt64>() == 1)
+          || (change.value.getType() == DB::Field::Types::Bool && change.value.safeGet<bool>());
+        if (!on) return true;
+      }
+    }
   }
   if (const auto *table = node.as<DB::ASTTableIdentifier>()) {
     if (isProtectedDatabase(table->getTableId().database_name)) return true;
+  } else if (const auto *id = dynamic_cast<const DB::ASTIdentifier *>(&node)) {
+    // A compound name led by a protected database in an expression position
+    // (`WITH system.users AS u …`, `x IN system.users`): it can only be a
+    // table of that database, or a column of a source named like it.
+    if (!id->isParam() && id->name_parts.size() >= 2 && isProtectedDatabase(id->name_parts[0])) return true;
   }
   if (const auto *fn = node.as<DB::ASTFunction>()) {
     if (isMetadataFunction(*fn)) return true;
@@ -405,6 +421,12 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   }
   if (const auto *create = node.as<DB::ASTCreateQuery>()) {
     if (isProtectedDatabase(create->as_database)) return true;
+    // The tables a view writes to or keeps its data in (`CREATE MATERIALIZED
+    // VIEW v TO system.t AS …`) are StorageIDs outside the tree.
+    if (create->targets) {
+      for (const auto &target : create->targets->targets)
+        if (isProtectedDatabase(target.table_id.database_name)) return true;
+    }
     // A database engine with arguments (MySQL, PostgreSQL, SQLite, the
     // Materialized* engines, …) connects to another server, whose argument
     // layout differs from the table function of the same name
@@ -447,6 +469,11 @@ bool anyNodeReadsMetadata(const DB::IAST &node) {
 
 bool readsMetadata(const DB::ASTPtr &ast, const std::string &sql) {
   if (!ast) return false;
+  // An Identifier query parameter (`FROM {db:Identifier}.{t:Identifier}`,
+  // `SELECT {f:Identifier}`) is a database, table, column or function name
+  // the request does not show. Read first: the walk below cannot name a
+  // parametrised table.
+  if (hasIdentifierQueryParameter(ast)) return true;
   if (anyNodeReadsMetadata(*ast)) return true;
   // The `_database` virtual column names the physical database (F-44aeb781be).
   return firstDeploymentIdentityCall(sql).has_value() || firstBareDeploymentIdentityName(ast).has_value()

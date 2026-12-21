@@ -408,3 +408,57 @@ TEST(StaticMetadataAccess, AppliesInDynamicModeToo) {
   dyn->set_upstream_logical_database_in_context("tenant1");
   expectRefused(req);
 }
+
+// Names the request does not show (Identifier query parameters), the
+// old-analyzer switch that turns a WITH alias of a metadata table into a
+// read, a compound metadata name in an expression position, and a view
+// target in a metadata database.
+TEST(StaticMetadataAccess, HiddenNamesAnalyzerSwitchAndViewTargetsAreRefused) {
+  const std::vector<std::string> refused = {
+    "SELECT * FROM {db:Identifier}.{t:Identifier}",
+    "SELECT * FROM {t:Identifier}",
+    "SELECT * FROM Transfer WHERE x IN {t:Identifier}",
+    "SELECT {f:Identifier}",
+    "SELECT {f:Identifier} FROM Transfer",
+    "SELECT * FROM Transfer ORDER BY {c:Identifier}",
+    "INSERT INTO Transfer (a) VALUES ({f:Identifier})",
+    "WITH system.users AS u SELECT 'default' IN u SETTINGS enable_analyzer = 0",
+    "WITH system.users AS u SELECT 'default' IN u SETTINGS allow_experimental_analyzer = 0",
+    "WITH system.users AS u SELECT 'default' IN u",
+    "WITH information_schema.tables AS u SELECT 'default' IN u",
+    "WITH SYSTEM.users AS u SELECT 1",
+    "SELECT system.users.name FROM Transfer",
+    "SELECT * FROM Transfer WHERE x IN (system.users AS u)",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = 0",
+    "SELECT * FROM Transfer SETTINGS ENABLE_ANALYZER = 0",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = false",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = '0'",
+    "SELECT * FROM Transfer SETTINGS allow_experimental_analyzer = 0",
+    "SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_analyzer = 0)",
+    "SET enable_analyzer = 0",
+    "CREATE MATERIALIZED VIEW mydb.mv TO system.users AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO information_schema.tables AS SELECT 1 AS a",
+    "CREATE MATERIALIZED VIEW mv TO SYSTEM.query_log AS SELECT * FROM Transfer",
+  };
+  for (const auto &sql : refused) expectRefused(sentioRequest(sql));
+
+  // The same shapes over ordinary names, and the analyzer kept on, pass.
+  for (const std::string sql : {
+         "WITH mydb.users AS u SELECT 1",
+         "SELECT t.name FROM Transfer AS t",
+         "SELECT * FROM Transfer SETTINGS enable_analyzer = 1",
+         "SELECT * FROM Transfer WHERE x = {v:String}",
+         "CREATE MATERIALIZED VIEW mydb.mv TO mydb.dst AS SELECT 1 AS a",
+       }) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
+  }
+
+  // A SettingsRewrite option cannot switch the analyzer off either.
+  auto req = sentioRequest("SELECT * FROM Transfer");
+  auto *setting = req.mutable_options(0)->mutable_settings_args()->add_settings();
+  setting->set_key("enable_analyzer");
+  setting->set_type(rewriter::SettingType::Uint64);
+  setting->set_uint64_value(0);
+  expectRefused(req);
+}
