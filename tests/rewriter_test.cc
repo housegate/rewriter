@@ -13992,3 +13992,43 @@ TEST(RewriteHardening, AnalyzerSwitchAfterAParameterValueIsRefused) {
     EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
   }
 }
+
+// The database-level statements that read dynamic_args under a later static
+// option get the same validation and protected-database refusals as when
+// that option is the active one.
+TEST(RewriteHardening, ShadowedDynamicArgsAreValidatedForDatabaseLevelStatements) {
+  const auto shadowed = [](const std::string &sql, bool si) {
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    AddTableRefOption(req, si);
+    AddEmptyStaticOption(req);
+    return req;
+  };
+  for (const bool si : {false, true}) {
+    for (const char *sql : {"CREATE DATABASE hg_safe", "DROP DATABASE IF EXISTS hg_safe", "CREATE DATABASE phys",
+                            "DROP DATABASE IF EXISTS phys", "CREATE DATABASE IF NOT EXISTS hg_promote"}) {
+      SCOPED_TRACE(std::string(sql) + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunDirectRewrite(shadowed(sql, si));
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+    }
+    // Ordinary names still pass.
+    EXPECT_EQ(RunDirectRewrite(shadowed("CREATE DATABASE db7", si)).code(), rewriter::RewriteCode::Success);
+    EXPECT_EQ(RunDirectRewrite(shadowed("DROP DATABASE db1", si)).code(), rewriter::RewriteCode::Success);
+    EXPECT_EQ(RunDirectRewrite(shadowed("USE db1", si)).sql_after_rewrite(), "USE phys");
+  }
+  // A shadowed map onto a metadata database, and shadowed storage-integrity
+  // arguments that do not validate, refuse the request.
+  auto to_system = shadowed("USE db1", false);
+  (*to_system.mutable_options(0)->mutable_table_name_args()->mutable_dynamic_args()->mutable_database_map())["db1"] = "system";
+  const auto use_system = RunDirectRewrite(std::move(to_system));
+  EXPECT_EQ(use_system.code(), rewriter::RewriteCode::InvalidRewriteRequest) << use_system.sql_after_rewrite();
+  auto bad_protected = shadowed("SHOW TABLES", false);
+  bad_protected.mutable_options(0)->mutable_table_name_args()->mutable_dynamic_args()->add_protected_databases("a b");
+  EXPECT_EQ(RunDirectRewrite(std::move(bad_protected)).code(), rewriter::RewriteCode::InvalidRewriteRequest);
+  auto bad_si = shadowed("USE db1", true);
+  bad_si.mutable_options(0)->mutable_table_name_args()->mutable_dynamic_args()->mutable_storage_integrity()
+    ->set_reserved_row_id_column("x`) FROM y --");
+  const auto invalid_si = RunDirectRewrite(std::move(bad_si));
+  EXPECT_EQ(invalid_si.code(), rewriter::RewriteCode::InvalidRewriteRequest) << invalid_si.sql_after_rewrite();
+  EXPECT_EQ(invalid_si.storage_integrity_contract_version(), rewriter::STORAGE_INTEGRITY_CONTRACT_UNSPECIFIED);
+}

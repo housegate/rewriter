@@ -197,6 +197,15 @@ HiddenNames hiddenNamesFor(
       addSecret(hidden.literals, upstream.password());
     }
   }
+  // Each option hides its own physical side: a name the static option lets
+  // the caller write does not unhide one of the shadowed dynamic option.
+  const auto flush = [&] {
+    for (const auto &db : physical)
+      if (!db.empty() && !visible.contains(db)) hidden.identifiers.push_back(db);
+    physical.clear();
+    visible.clear();
+  };
+  flush();
   if (selection.mode == rewriter_handlers::TableRewriteMode::Static) {
     const auto &args = *selection.static_args;
     const auto addOrigin = [&visible](const std::string &origin) {
@@ -214,8 +223,7 @@ HiddenNames hiddenNamesFor(
       addSecret(hidden.literals, remote.password());
     }
   }
-  for (const auto &db : physical)
-    if (!db.empty() && !visible.contains(db)) hidden.identifiers.push_back(db);
+  flush();
   return hidden;
 }
 
@@ -304,6 +312,24 @@ void RewriterServiceImpl::doRewrite(
       response->set_message(protected_error);
       response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
       return;
+    }
+  }
+
+  // The database-level handlers (USE, SHOW TABLES / DATABASES, CREATE / DROP
+  // DATABASE, GRANT) read dynamic_args even under a later static option.
+  // Those arguments get the same validation, without the acknowledgement
+  // (which belongs to the active option).
+  if (si_selection.mode != rewriter_handlers::TableRewriteMode::Dynamic) {
+    if (const auto *shadowed = rewriter_handlers::findDynamicArgs(request->options())) {
+      std::string shadowed_error;
+      if ((rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
+           && !rewriter_handlers::validateStorageIntegrity(*shadowed, &shadowed_error))
+          || !rewriter_handlers::validateProtectedDatabases(*shadowed, &shadowed_error)) {
+        response->set_sql_after_rewrite(original_query);
+        response->set_message(shadowed_error);
+        response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
+        return;
+      }
     }
   }
 

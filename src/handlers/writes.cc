@@ -867,6 +867,14 @@ WriteDispatchResult handleWriteQuery(DB::ASTPtr ast,
       // (otherwise we reject below), so physical_database stays empty.
       recordAccessedDatabase(response, target_db, dynamic);
 
+      // A protected database is not a name the caller may create. The
+      // table-reference preflight refuses it when these arguments are the
+      // active option; under a later static option this is the only check.
+      if (protectedDatabase(target_db, *dynamic)) {
+        rejectInvalidRequest(response, protectedDatabaseRejectMessage(target_db));
+        return WriteDispatchResult::Rejected;
+      }
+
       // Check 1: target logical DB already mapped in database_map → reject
       // (mirrors "database already exists" for the proxy's view of the
       // world). IF NOT EXISTS lets us silently fall through to the debug
@@ -1042,6 +1050,12 @@ WriteDispatchResult handleWriteQuery(DB::ASTPtr ast,
       // IF EXISTS miss we still record the access (with empty physical) so
       // downstream sees the attempted target.
       recordAccessedDatabase(response, target_db, dynamic);
+
+      // As for CREATE DATABASE above.
+      if (protectedDatabase(target_db, *dynamic)) {
+        rejectInvalidRequest(response, protectedDatabaseRejectMessage(target_db));
+        return WriteDispatchResult::Rejected;
+      }
 
       const auto db_map_it = dynamic->database_map().find(target_db);
       if (db_map_it == dynamic->database_map().end()) {
