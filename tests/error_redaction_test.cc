@@ -260,3 +260,28 @@ TEST(ErrorExecutionContext, AcknowledgesOnlyVerifiedReplay) {
   req.set_refuse_metadata_access(true);
   expectWithheld(run(req), "rewrite failed", "fixture-sec");
 }
+
+// SHOW TABLES reads dynamic_args even when a later static option shadows it,
+// and may route through that option's remote upstream; an error naming its
+// physical database, address or password is withheld all the same.
+TEST(ErrorRedaction, ShadowedDynamicArgsUsedByDatabaseLevelStatementsAreHidden) {
+  const auto request = [](const std::string &err) {
+    RewriteErrorMessageRequest req;
+    req.set_sql("SHOW TABLES");
+    req.set_error_message(err);
+    auto *dyn = addDynamic(&req);
+    (*dyn->mutable_database_map())["tenant2"] = "physical_db_2";
+    (*dyn->mutable_logical_database_to_remote_upstream_index())["tenant1"] = "us_east";
+    auto &upstream = (*dyn->mutable_remote_upstreams())["us_east"];
+    upstream.set_addr("ch-remote-1.internal:9000");
+    upstream.set_user("viewer");
+    upstream.set_password("s3cret-pass");
+    auto *shadowing = req.add_options();
+    shadowing->set_op(rewriter::RewriteOp::TableNameRewrite);
+    shadowing->mutable_table_name_args()->mutable_static_args();
+    return req;
+  };
+  expectWithheld(run(request("Code: 210. Connection refused (ch-remote-1.internal:9000).")), "", "ch-remote-1");
+  expectWithheld(run(request("Code: 516. Authentication failed for password s3cret-pass.")), "", "s3cret-pass");
+  expectWithheld(run(request("Code: 81. Database physical_db_2 does not exist.")), "", "physical_db_2");
+}

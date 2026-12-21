@@ -13831,3 +13831,27 @@ TEST(RewriteHardening, CteOptionAliasErasureIsOrderIndependent) {
     }
   }
 }
+
+// GRANT / REVOKE read dynamic_args even when a later static option shadows
+// it; the storage-integrity refusal follows the same arguments.
+TEST(RewriteHardening, GrantOnStorageIntegrityTableUnderShadowedDynamicArgs) {
+  for (const char *sql : {"GRANT SELECT ON db1.t TO u", "REVOKE SELECT ON db1.t FROM u",
+                          "GRANT SELECT ON hg_safe.db1__t TO u", "GRANT SELECT ON hg_safe.* TO u"}) {
+    SCOPED_TRACE(sql);
+    const auto alone = RunTableRef(sql, /*si=*/true);
+    ASSERT_NE(alone.code(), rewriter::RewriteCode::Success) << alone.sql_after_rewrite();
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    AddTableRefOption(req, /*si=*/true);
+    AddEmptyStaticOption(req);
+    const auto resp = RunDirectRewrite(std::move(req));
+    EXPECT_EQ(resp.code(), alone.code()) << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.message(), alone.message());
+  }
+  // An ordinary table is still granted under the shadowed arguments.
+  rewriter::RewriteSQLRequest req;
+  req.set_sql("GRANT SELECT ON db1.o TO u");
+  AddTableRefOption(req, /*si=*/true);
+  AddEmptyStaticOption(req);
+  EXPECT_EQ(RunDirectRewrite(std::move(req)).code(), rewriter::RewriteCode::Success);
+}

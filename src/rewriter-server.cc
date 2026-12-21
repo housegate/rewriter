@@ -158,8 +158,13 @@ HiddenNames hiddenNamesFor(
   std::set<std::string> physical;
   std::set<std::string> visible;  // names the caller may write itself
   const auto selection = rewriter_handlers::findActiveTableRewrite(options);
-  if (selection.mode == rewriter_handlers::TableRewriteMode::Dynamic) {
-    const auto &args = *selection.dynamic_args;
+  // The database-level handlers (USE, SHOW TABLES / DATABASES, GRANT, …) read
+  // dynamic_args even when a later static option shadows it, so its physical
+  // side is hidden in that case too.
+  const auto *dynamic = selection.mode == rewriter_handlers::TableRewriteMode::Dynamic
+    ? selection.dynamic_args : rewriter_handlers::findDynamicArgs(options);
+  if (dynamic) {
+    const auto &args = *dynamic;
     // Candidates, kept only when the table-reference policy protects them
     // (protectedDatabase): the SI databases count while the surface is active,
     // and reserved_databases only under contract V2, as for every other rule.
@@ -184,7 +189,8 @@ HiddenNames hiddenNamesFor(
       addRemoteAddress(hidden.literals, upstream.addr());
       addSecret(hidden.literals, upstream.password());
     }
-  } else if (selection.mode == rewriter_handlers::TableRewriteMode::Static) {
+  }
+  if (selection.mode == rewriter_handlers::TableRewriteMode::Static) {
     const auto &args = *selection.static_args;
     const auto addOrigin = [&visible](const std::string &origin) {
       if (const auto db = databasePart(origin); !db.empty()) visible.insert(std::string(db));

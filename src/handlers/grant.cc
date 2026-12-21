@@ -84,11 +84,15 @@ GrantDispatchResult handleGrantQuery(DB::ASTPtr ast,
   // SI classification must precede every generic GRANT/REVOKE reject,
   // including ATTACH GRANT and database scope. Legacy consumers fail closed
   // only when the rejection carries an SI access marker.
-  const auto selection = findActiveTableRewrite(request->options());
   const auto *dynamic = findDynamicArgs(request->options());
-  if (selection.mode == TableRewriteMode::Dynamic
-      && storageIntegritySurfaceActive(*selection.dynamic_args)) {
-    const auto &args = *selection.dynamic_args;
+  // Keyed on the arguments the handler consumes below (findDynamicArgs),
+  // which a later static option does not shadow for a database-level
+  // statement.
+  if (dynamic && storageIntegritySurfaceActive(*dynamic)) {
+    const auto &args = *dynamic;
+    TableRewriteSelection selection;
+    selection.mode = TableRewriteMode::Dynamic;
+    selection.dynamic_args = dynamic;
     for (const auto &elem : grant->access_rights_elements) {
       const std::string original_database = elem.default_database
         ? std::string() : elem.database;
