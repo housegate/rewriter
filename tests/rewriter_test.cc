@@ -13788,3 +13788,46 @@ TEST(RewriteHardening, ValuesRowQuerySettingsAreChecked) {
     EXPECT_EQ(plain.code(), rewriter::RewriteCode::Success) << plain.message();
   }
 }
+
+// Whether a CommonTableExprRewrite alias is treated as a table must not
+// depend on the order the option bodies are visited in: a body that names
+// another option's alias (or its own) used to put that name back among the
+// accessed tables after it had been erased.
+TEST(RewriteHardening, CteOptionAliasErasureIsOrderIndependent) {
+  const std::string unbound = "\" does not bind every reference to its name";
+  // Several spellings, so both visiting orders of the two bodies occur.
+  for (const std::string a : {"c", "d", "x1", "zz", "alpha", "b"}) {
+    for (const std::string b : {"e", "y2", "omega", "a", "k"}) {
+      const std::map<std::string, std::string> bodies = {{a, "SELECT 1 AS v"}, {b, "SELECT * FROM " + a}};
+      for (const std::string sql : {"WITH 1 AS " + a + " SELECT * FROM " + a,
+                                    "SELECT * FROM view(SELECT * FROM " + a + ")",
+                                    "CREATE VIEW db1.v AS WITH 1 AS " + a + " SELECT * FROM " + a}) {
+        for (const char *context : {"db1", ""}) {
+          for (const bool si : {false, true}) {
+            SCOPED_TRACE(sql + " [" + a + "," + b + "] ctx=" + context + (si ? " [V2]" : ""));
+            const auto resp = RunCteOption(sql, bodies, si, /*cte_first=*/false, context);
+            EXPECT_EQ(resp.code(), rewriter::RewriteCode::InvalidRewriteRequest) << resp.sql_after_rewrite();
+            EXPECT_EQ(resp.message(), "common table expression \"" + a + unbound);
+            EXPECT_EQ(resp.sql_after_rewrite(), sql);
+          }
+        }
+      }
+      // Bound everywhere: the second body reads the first through its CTE.
+      const auto ok = RunCteOption("SELECT * FROM " + b, bodies);
+      EXPECT_EQ(ok.code(), rewriter::RewriteCode::Success) << ok.message();
+      EXPECT_EQ(ok.original_accessed_tables_size(), 0);
+      EXPECT_EQ(ok.sql_after_rewrite().find("phys"), std::string::npos) << ok.sql_after_rewrite();
+    }
+  }
+  // A body that names its own alias reads a table of that name, which the
+  // alias makes ambiguous everywhere else: refused.
+  const std::map<std::string, std::string> self = {{"c", "SELECT a FROM db1.o UNION ALL SELECT a FROM c"}};
+  for (const char *sql : {"WITH 1 AS c SELECT * FROM c", "SELECT * FROM view(SELECT * FROM c)", "SELECT * FROM c"}) {
+    for (const char *context : {"db1", ""}) {
+      SCOPED_TRACE(std::string(sql) + " ctx=" + context);
+      const auto resp = RunCteOption(sql, self, false, false, context);
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.sql_after_rewrite(), sql);
+    }
+  }
+}

@@ -1440,14 +1440,15 @@ void handleSelectQuery(DB::ASTPtr ast,
     std::vector<std::string> failed_aliases;
     auto cte_ast_map = DB::parseCTEMapToAST(cte_map, &failed_aliases);
     for (const auto &a : failed_aliases) response->add_failed_cte_aliases(a);
-    for (const auto &kv : cte_ast_map) {
-      // CTE alias was parsed as a bare-table reference in the outer AST;
-      // drop it so the CTE body's actual tables stand in for it.
-      eraseAccessedByWrittenName(originals, kv.first);
-      collectAccessedTablePairsFromAST(kv.second, originals);
-    }
+    for (const auto &kv : cte_ast_map) collectAccessedTablePairsFromAST(kv.second, originals);
     preparsed_cte_ast_maps.push_back(std::move(cte_ast_map));
   }
+  // A CTE alias was parsed as a bare-table reference, in the outer AST or in
+  // another body (or its own); drop it so the CTE body's actual tables stand
+  // in for it. Erased after every body is collected: erasing as each body
+  // was visited let a later body put an alias back, in hash order.
+  for (const auto &cte_ast_map : preparsed_cte_ast_maps)
+    for (const auto &kv : cte_ast_map) eraseAccessedByWrittenName(originals, kv.first);
 
   // Resolve each originally-accessed table against the active TableNameRewrite
   // selection so callers get logical/physical/is_remote without having to
@@ -1525,8 +1526,9 @@ void handleSelectQuery(DB::ASTPtr ast,
   // table rewrite.
   if (!rewriteHasColumnInTable(ast, selection, response)) return;
   // An unresolved unqualified name, after every other check of the walk.
-  if (rejectUnresolvedUnqualifiedTable(ast, selection, preparsed_cte_ast_maps, response,
-                                       rewriter::RewriteCode::InvalidRewriteRequest)) return;
+  // Inlined bodies are part of `ast`: no alias is pre-bound for them.
+  if (rejectUnresolvedUnqualifiedTable(ast, selection, ctes_inlined ? std::vector<ParsedCTEASTMap>{} : preparsed_cte_ast_maps,
+                                       response, rewriter::RewriteCode::InvalidRewriteRequest)) return;
 
   std::map<std::string, std::string> table_rewrites;
   ast = applyRewriteOptions(request->options(), ast, &preparsed_cte_ast_maps, &table_rewrites, ctes_inlined);
@@ -1660,12 +1662,12 @@ void rewriteEmbeddedBody(
     std::vector<std::string> failed_aliases;
     auto cte_ast_map = DB::parseCTEMapToAST(cte_map, &failed_aliases);
     for (const auto &a : failed_aliases) response->add_failed_cte_aliases(a);
-    for (const auto &kv : cte_ast_map) {
-      eraseAccessedByWrittenName(originals, kv.first);
-      collectAccessedTablePairsFromAST(kv.second, originals);
-    }
+    for (const auto &kv : cte_ast_map) collectAccessedTablePairsFromAST(kv.second, originals);
     preparsed_cte_ast_maps.push_back(std::move(cte_ast_map));
   }
+  // After every body is collected (see handleSelectQuery).
+  for (const auto &cte_ast_map : preparsed_cte_ast_maps)
+    for (const auto &kv : cte_ast_map) eraseAccessedByWrittenName(originals, kv.first);
 
   const auto selection = findActiveTableRewrite(options);
   const bool ctes_inlined = selection.mode == TableRewriteMode::Dynamic && !preparsed_cte_ast_maps.empty();
@@ -1724,7 +1726,9 @@ void rewriteEmbeddedBody(
   if (!rewriteHasColumnInTable(body, selection, response, body_code)) return;
   // The write statement's own targets were resolved first; this refusal is
   // the statement's final answer, so it drops their table_rewrites too.
-  if (rejectUnresolvedUnqualifiedTable(body, selection, preparsed_cte_ast_maps, response, body_code)) return;
+  if (rejectUnresolvedUnqualifiedTable(body, selection,
+                                       ctes_inlined ? std::vector<ParsedCTEASTMap>{} : preparsed_cte_ast_maps, response,
+                                       body_code)) return;
 
   std::map<std::string, std::string> table_rewrites;
   body = applyRewriteOptions(options, body, &preparsed_cte_ast_maps,
