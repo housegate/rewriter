@@ -193,9 +193,20 @@ std::vector<const DB::IAST *> showBodies(const DB::IAST &show) {
 bool anyIdentifierSubstitution(const DB::IAST &node) {
   if (isIdentifierParameter(&node)) return true;
   if (const auto *param = node.as<DB::ASTQueryParameter>(); param && param->type == "Identifier") return true;
+  // `MV … TO {db:Identifier}.{t:Identifier}` keeps the target as a
+  // parameterised AST outside `children`.
+  if (const auto *create = node.as<DB::ASTCreateQuery>(); create && create->targets) {
+    for (const auto kind : create->targets->getKinds())
+      if (create->targets->hasTableASTWithQueryParams(kind)) return true;
+  }
   bool found = false;
   forEachChild(node, [&](const DB::ASTPtr &child) {
     if (!found && child) found = anyIdentifierSubstitution(*child);
+  });
+  // The expressions kept outside `children` (CHECK TABLE's PARTITION, a row
+  // policy's filters, …).
+  forEachUnadoptedExpression(node, [&](const DB::ASTPtr &expression) {
+    if (!found) found = anyIdentifierSubstitution(*expression);
   });
   return found;
 }

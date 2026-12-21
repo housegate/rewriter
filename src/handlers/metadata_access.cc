@@ -349,6 +349,13 @@ bool nodeReadsMetadata(const DB::IAST &node) {
         if (!on) return true;
       }
     }
+    // `name = DEFAULT` is kept apart from `changes`. It resets the setting to
+    // the server's or the profile's value, which this check cannot see.
+    for (const auto &name : set->default_settings) {
+      const std::string setting = lowerAscii(name);
+      if (sqlBearingSetting(name) || setting == "enable_analyzer" || setting == "allow_experimental_analyzer")
+        return true;
+    }
   }
   if (const auto *table = node.as<DB::ASTTableIdentifier>()) {
     if (isProtectedDatabase(table->getTableId().database_name)) return true;

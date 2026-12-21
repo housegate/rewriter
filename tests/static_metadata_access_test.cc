@@ -462,3 +462,33 @@ TEST(StaticMetadataAccess, HiddenNamesAnalyzerSwitchAndViewTargetsAreRefused) {
   setting->set_uint64_value(0);
   expectRefused(req);
 }
+
+// Names and settings ClickHouse's parser keeps outside the walked tree: a
+// parametrised view target, an Identifier parameter in an expression held in
+// a field, and a `name = DEFAULT` setting.
+TEST(StaticMetadataAccess, ParametrisedTargetsUnadoptedExpressionsAndDefaultSettingsAreRefused) {
+  const std::vector<std::string> refused = {
+    "CREATE MATERIALIZED VIEW mydb.mv TO {db:Identifier}.{t:Identifier} AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO system.{t:Identifier} AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO {t:Identifier} AS SELECT 1 AS a",
+    "CHECK TABLE Transfer PARTITION (1, (SELECT count() FROM {db:Identifier}.{t:Identifier}))",
+    "CHECK TABLE Transfer PARTITION {p:Identifier}",
+    "CREATE ROW POLICY p ON Transfer USING {f:Identifier}",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS allow_experimental_analyzer = DEFAULT",
+    "SET enable_analyzer = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS asterisk_include_virtual_columns = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS max_threads = 1, compatibility = DEFAULT",
+    "SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_global_with_statement = DEFAULT)",
+  };
+  for (const auto &sql : refused) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.message(), kRefused) << sql;
+  }
+  for (const std::string sql : {"SELECT * FROM Transfer SETTINGS max_threads = DEFAULT",
+                                "CREATE MATERIALIZED VIEW mydb.mv TO mydb.dst AS SELECT 1 AS a"}) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
+  }
+}
