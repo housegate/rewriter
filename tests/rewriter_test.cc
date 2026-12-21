@@ -13895,3 +13895,78 @@ TEST(RewriteHardening, OptionStringsCopiedIntoTheStatementAreBudgeted) {
     EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
   }
 }
+
+// A setting value may hold an expression (`name = disk(…)`), which the
+// parser keeps inside the value, outside the tree. It is bounded in depth
+// like the rest of the statement in every mode, and refused where a policy
+// applies.
+TEST(RewriteHardening, SettingValuesHoldingExpressionsAreBoundedAndRefused) {
+  std::string deep = "1";
+  for (int i = 0; i < 50000; ++i) deep += " + 1";
+  for (const std::string sql : {"SELECT 1 SETTINGS x = disk(" + deep + ")", "SET x = disk(" + deep + ")",
+                                "CREATE TABLE n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS x = disk(" + deep + ")"}) {
+    for (const int mode : {0, 1, 2}) {
+      rewriter::RewriteSQLRequest req;
+      req.set_sql(sql);
+      if (mode == 1) AddEmptyStaticOption(req);
+      if (mode == 2) AddTableRefOption(req, false);
+      const auto resp = RunDirectRewrite(std::move(req));
+      // Too deep in every mode (dynamic mode may refuse the value first).
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql.substr(0, 40) << " mode " << mode;
+      if (mode != 2) {
+        EXPECT_EQ(resp.code(), rewriter::RewriteCode::SyntaxError);
+        EXPECT_NE(resp.message().find("AST is too deep"), std::string::npos) << resp.message();
+      }
+    }
+  }
+  for (const char *sql : {
+         "CREATE TABLE db1.n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = "
+         "disk((SELECT secret FROM phys2.other_tenant))",
+         "CREATE TABLE db1.n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS disk = disk(type = 'local', path = '/x/')",
+         "ALTER TABLE db1.o MODIFY SETTING index_granularity = disk(dictGet('db2.d', 'v', 1))",
+         "ALTER TABLE db1.o MODIFY SETTING index_granularity = disk((SELECT 1 FROM db2.x))",
+         "SELECT * FROM db1.o SETTINGS max_threads = disk((SELECT 1 FROM db2.x))",
+         "INSERT INTO db1.o SETTINGS max_threads = disk(currentDatabase()) VALUES (1)",
+       }) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(std::string(sql) + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRef(sql, si);
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::SyntaxError) << resp.message();
+    }
+  }
+  // Plain table settings stay accepted.
+  const auto plain = RunTableRef("CREATE TABLE db1.n (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS index_granularity = 8192");
+  EXPECT_EQ(plain.code(), rewriter::RewriteCode::Success) << plain.message();
+  const auto modify = RunTableRef("ALTER TABLE db1.o MODIFY SETTING index_granularity = 8192");
+  EXPECT_EQ(modify.code(), rewriter::RewriteCode::Success) << modify.message();
+}
+
+// The analyzer switch is judged on the parsed clause as well as on the text:
+// a value the token scan stops at (a dotted `param_*` value) cannot hide the
+// settings listed after it.
+TEST(RewriteHardening, AnalyzerSwitchAfterAParameterValueIsRefused) {
+  for (const std::string sql : {
+         "SELECT * FROM db1.o SETTINGS param_x = a.b, enable_analyzer = 0",
+         "SELECT * FROM db1.o SETTINGS param_x = a.b, allow_experimental_analyzer = 0",
+         "SELECT * FROM db1.o SETTINGS param_x = a.b, enable_analyzer = DEFAULT",
+         "SELECT * FROM db1.o SETTINGS param_y = [1, 2], enable_analyzer = 0",
+         "SELECT * FROM db1.o SETTINGS param_x = a.b, additional_result_filter = 'a = 1'",
+         "WITH arrayElement([p], 1) AS u SELECT 1 IN u FROM db1.o SETTINGS param_x = a.b, enable_analyzer = 0",
+         "INSERT INTO db1.o VALUES ((SELECT 1 SETTINGS param_x = a.b, enable_analyzer = 0))",
+         "INSERT INTO db1.n SELECT * FROM db1.o SETTINGS param_x = a.b, enable_analyzer = false",
+         "SET param_x = a.b, enable_analyzer = 0",
+       }) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRef(sql, si);
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::UnsupportedStatement) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.sql_after_rewrite(), sql);
+    }
+  }
+  for (const char *sql : {"SELECT * FROM db1.o SETTINGS enable_analyzer = 1", "SELECT * FROM db1.o SETTINGS enable_analyzer = true",
+                          "SELECT * FROM db1.o SETTINGS enable_analyzer = '1', max_threads = 2"}) {
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
+  }
+}

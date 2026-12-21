@@ -15,12 +15,14 @@
 #include <Parsers/ASTBackupQuery.h>
 #include <Parsers/ASTCheckQuery.h>
 #include <Parsers/ASTColumnsTransformers.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTShowColumnsQuery.h>
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTTTLElement.h>
 #include <Parsers/ASTWatchQuery.h>
 #include <Parsers/ASTWindowDefinition.h>
+#include <Parsers/FieldFromAST.h>
 #include <Parsers/Access/ASTCreateMaskingPolicyQuery.h>
 #include <Parsers/Access/ASTCreateRowPolicyQuery.h>
 #include <Parsers/IAST.h>
@@ -167,7 +169,8 @@ inline void forEachShowTrailingClause(const DB::IAST &node, F &&f) {
 // statement no handler models: the SHOW trailing clauses above, a row
 // policy's USING / WITH CHECK filters, a masking policy's UPDATE assignments
 // and WHERE, CHECK TABLE's PARTITION, WATCH's LIMIT and BACKUP / RESTORE's
-// partitions, SETTINGS and cluster host ids. None is adopted as a child (the
+// partitions, SETTINGS and cluster host ids, and a setting value that holds
+// an expression. None is adopted as a child (the
 // table-reference policy answers these statements as wholes), but each can
 // hold an arbitrarily deep expression that clone() and the formatter recurse
 // into, so the depth check, the metadata-access walk and the identity walks
@@ -193,6 +196,17 @@ inline void forEachUnadoptedExpression(const DB::IAST &node, F &&f) {
         for (const auto &partition : *element.partitions) visit(partition);
     visit(backup->settings);
     visit(backup->cluster_host_ids);
+  } else if (const auto *set = node.as<DB::ASTSetQuery>()) {
+    // A setting value that is an expression (`name = disk(…)`, in a query's
+    // SETTINGS, a SET, a table's SETTINGS or MODIFY SETTING) is an AST held
+    // inside the value's Field, which the formatter recurses into.
+    for (const auto &change : set->changes) {
+      DB::CustomType custom;
+      if (!change.value.tryGet<DB::CustomType>(custom)
+          || std::string_view(custom.getTypeName()) != DB::FieldFromASTImpl::name)
+        continue;
+      visit(dynamic_cast<const DB::FieldFromASTImpl &>(custom.getImpl()).ast);
+    }
   }
 }
 

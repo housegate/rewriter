@@ -13,7 +13,12 @@
 #include <Parsers/Access/ASTShowCreateAccessEntityQuery.h>
 #include <Parsers/Access/ASTShowGrantsQuery.h>
 #include <Parsers/Access/ASTShowPrivilegesQuery.h>
+#include <Parsers/TablePropertiesQueriesASTs.h>
+#include <Parsers/ASTExplainQuery.h>
 #include <Parsers/ASTExpressionList.h>
+#include <Parsers/ASTSelectIntersectExceptQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTInsertQuery.h>
@@ -476,6 +481,36 @@ bool anyNodeReadsMetadata(const DB::IAST &node) {
 
 bool readsMetadata(const DB::ASTPtr &ast, const std::string &sql) {
   if (!ast) return false;
+  // Only the statement kinds whose names the walk below reads: a query, an
+  // INSERT, a statement with one table target (CREATE, DROP, ALTER, EXISTS,
+  // SHOW CREATE, CHECK TABLE, OPTIMIZE, …), DESCRIBE, RENAME, USE, SET, SHOW
+  // COLUMNS / INDEX and EXPLAIN. Every other kind (access control and row or
+  // masking policies, SYSTEM, KILL, BACKUP, transactions, …) names its
+  // objects in fields no walk reads, and the rewriter does not model it:
+  // refused outright.
+  const DB::IAST &root = *ast;
+  if (!(root.as<DB::ASTSelectWithUnionQuery>() || root.as<DB::ASTSelectQuery>()
+        || root.as<DB::ASTSelectIntersectExceptQuery>() || root.as<DB::ASTInsertQuery>()
+        || dynamic_cast<const DB::ASTQueryWithTableAndOutput *>(&root) || root.as<DB::ASTDescribeQuery>()
+        || root.as<DB::ASTRenameQuery>() || root.as<DB::ASTUseQuery>() || root.as<DB::ASTSetQuery>()
+        || root.as<DB::ASTShowColumnsQuery>() || root.as<DB::ASTShowIndexesQuery>()
+        || root.as<DB::ASTExplainQuery>()))
+    return true;
+  // `{name:Identifier}` anywhere in the text. The parser drops or hides some
+  // of them (an alias inside parentheses), so the tokens are read as well as
+  // the tree; the scan stops at text the lexer cannot read, which can only
+  // be an INSERT's inline data.
+  {
+    std::vector<DB::Token> tokens;
+    DB::Lexer lexer(sql.data(), sql.data() + sql.size());
+    for (DB::Token token = lexer.nextToken(); !token.isEnd() && !token.isError(); token = lexer.nextToken())
+      if (token.type != DB::TokenType::Whitespace && token.type != DB::TokenType::Comment) tokens.push_back(token);
+    for (size_t i = 0; i + 4 < tokens.size(); ++i)
+      if (tokens[i].type == DB::TokenType::OpeningCurlyBrace && tokens[i + 1].type == DB::TokenType::BareWord
+          && tokens[i + 2].type == DB::TokenType::Colon && wordIs(tokens[i + 3], "identifier")
+          && tokens[i + 4].type == DB::TokenType::ClosingCurlyBrace)
+        return true;
+  }
   // An Identifier query parameter (`FROM {db:Identifier}.{t:Identifier}`,
   // `SELECT {f:Identifier}`) is a database, table, column or function name
   // the request does not show. Read first: the walk below cannot name a

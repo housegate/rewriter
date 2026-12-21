@@ -193,6 +193,10 @@ std::vector<const DB::IAST *> showBodies(const DB::IAST &show) {
 bool anyIdentifierSubstitution(const DB::IAST &node) {
   if (isIdentifierParameter(&node)) return true;
   if (const auto *param = node.as<DB::ASTQueryParameter>(); param && param->type == "Identifier") return true;
+  // `expr AS {name:Identifier}`: held in a field, and never printed.
+  if (const auto *with_alias = dynamic_cast<const DB::ASTWithAlias *>(&node);
+      with_alias && with_alias->parametrised_alias)
+    return true;
   // `MV … TO {db:Identifier}.{t:Identifier}` keeps the target as a
   // parameterised AST outside `children`.
   if (const auto *create = node.as<DB::ASTCreateQuery>(); create && create->targets) {
@@ -1251,8 +1255,16 @@ bool rejectSettingChanges(const DB::ASTPtr &settings_ast, rewriter::RewriteSQLRe
                           bool sql_bearing) {
   const auto *settings = settings_ast ? settings_ast->as<DB::ASTSetQuery>() : nullptr;
   if (!settings) return false;
-  for (const auto &change : settings->changes)
+  for (const auto &change : settings->changes) {
     if (rejectTableSettingName(change.name, response, sql_bearing)) return true;
+    // A value that holds an expression (`name = disk(<expressions>)`, a
+    // parameter): no handler rewrites what it reads.
+    if (change.value.getType() == DB::Field::Types::CustomType) {
+      response->set_code(rewriter::RewriteCode::UnsupportedStatement);
+      response->set_message(std::string(kUnsupportedStatementMessage));
+      return true;
+    }
+  }
   // `name = DEFAULT` is kept apart from `changes`.
   for (const auto &name : settings->default_settings)
     if (rejectTableSettingName(name, response, sql_bearing)) return true;
@@ -2070,6 +2082,9 @@ SettingsText scanSettingsText(const std::string &sql) {
           || (strict && (radix || (signed_value && non_finite))))
         found.exotic.insert(lowerName(name));
       ++j;
+      // A value that goes on past its first token with a dot (`param_x =
+      // a.b`) ends the scan before the names listed after it: fail closed.
+      if (j < tokens.size() && tokens[j].type == DB::TokenType::Dot) found.escaped_name = true;
       if (j >= tokens.size() || tokens[j].type != DB::TokenType::Comma) return;
       ++j;
     }
@@ -2114,6 +2129,20 @@ bool mentionsSettings(const std::string &sql) {
 
 } // namespace
 
+namespace {
+
+bool keepsAnalyzerOn(const DB::Field &value) {
+  if (value.getType() == DB::Field::Types::UInt64) return value.safeGet<UInt64>() == 1;
+  if (value.getType() == DB::Field::Types::Bool) return value.safeGet<bool>();
+  if (value.getType() == DB::Field::Types::String) {
+    const std::string text = lowerName(value.safeGet<String>());
+    return text == "1" || text == "true";
+  }
+  return false;
+}
+
+} // namespace
+
 bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *response,
                          const std::string *sql) {
   std::vector<const DB::ASTSetQuery *> clauses;
@@ -2144,10 +2173,13 @@ bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *re
   if (text.escaped_name || text.set_shorthand) return refuse(std::string(kUnsupportedStatementMessage));
   if (clauses.empty()) return false;
   for (const auto *clause : clauses) {
+    // The analyzer switch is judged on the parsed clause too, so a value the
+    // token scan stops at cannot hide it: only 1 / true keeps the analyzer on.
     for (const auto &change : clause->changes)
-      if (sqlBearingSetting(change.name)) return refuse(tableSettingRefusedMessage(change.name));
+      if (sqlBearingSetting(change.name) || (isAnalyzerSetting(change.name) && !keepsAnalyzerOn(change.value)))
+        return refuse(tableSettingRefusedMessage(change.name));
     for (const auto &name : clause->default_settings)
-      if (sqlBearingSetting(name)) return refuse(tableSettingRefusedMessage(name));
+      if (sqlBearingSetting(name) || isAnalyzerSetting(name)) return refuse(tableSettingRefusedMessage(name));
   }
   for (const auto *clause : clauses) {
     // A compound (dotted) name — a custom setting to ClickHouse — is refused

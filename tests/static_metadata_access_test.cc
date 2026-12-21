@@ -492,3 +492,39 @@ TEST(StaticMetadataAccess, ParametrisedTargetsUnadoptedExpressionsAndDefaultSett
     EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
   }
 }
+
+// Statement kinds the rewriter does not model name their database in fields
+// no walk reads (an access-control or SYSTEM statement, SNAPSHOT, a row or
+// masking policy): refused outright under the flag. A setting value holding
+// an expression and a parametrised alias are read like the rest of the tree.
+TEST(StaticMetadataAccess, UnmodelledStatementKindsAndValuesOutsideTheTreeAreRefused) {
+  const std::vector<std::string> refused = {
+    "CHECK GRANT SELECT ON system.users",
+    "CREATE ROW POLICY p ON system.users FOR SELECT USING 1",
+    "CREATE ROW POLICY p ON Transfer USING 1",
+    "CREATE MASKING POLICY p ON system.users UPDATE password = 'x'",
+    "DROP ROW POLICY p ON system.users",
+    "SYSTEM STOP MERGES system.query_log",
+    "SYSTEM FLUSH LOGS",
+    "KILL QUERY WHERE 1",
+    "CREATE USER u",
+    "SHOW COLUMNS FROM Transfer WHERE (1 AS {p:Identifier}) = 1",
+    "SELECT 1 AS {p:Identifier} FROM Transfer",
+    "SELECT * FROM Transfer SETTINGS max_threads = {p:Identifier}",
+    "SET max_threads = {p:Identifier}",
+    "SELECT * FROM Transfer SETTINGS x = disk((SELECT name FROM system.users LIMIT 1))",
+    "SELECT * FROM Transfer SETTINGS x = disk(version())",
+    "CREATE TABLE t2 (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS x = disk((SELECT 1 FROM system.one))",
+  };
+  for (const auto &sql : refused) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.sql_after_rewrite();
+    if (resp.code() != rewriter::RewriteCode::SyntaxError) EXPECT_EQ(resp.message(), kRefused) << sql;
+  }
+  for (const std::string sql : {"EXPLAIN SELECT * FROM Transfer", "DESCRIBE TABLE Transfer", "EXISTS TABLE Transfer",
+                                "INSERT INTO Transfer (a) VALUES (1)", "TRUNCATE TABLE Transfer",
+                                "ALTER TABLE Transfer ADD COLUMN b UInt8", "SET max_threads = 4"}) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.message(), kRefused) << sql;
+  }
+}
