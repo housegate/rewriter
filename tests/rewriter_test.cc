@@ -13287,3 +13287,112 @@ TEST(RewriteHardening, ValuesRowFieldOnlyMembersAreChecked) {
     }
   }
 }
+
+namespace {
+
+// A TableNameRewrite option that a later one shadows. Whatever it maps, it
+// must not be executed.
+void AddShadowedDynamicOption(rewriter::RewriteSQLRequest &req) {
+  auto *opt = req.add_options();
+  opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+  auto *dyn = opt->mutable_table_name_args()->mutable_dynamic_args();
+  (*dyn->mutable_database_map())["db1"] = "evil_phys";
+  dyn->add_known_physical_databases("evil_phys");
+  dyn->set_upstream_logical_database_in_context("db1");
+  (*dyn->mutable_logical_database_to_remote_upstream_index())["db1"] = "up";
+  auto &upstream = (*dyn->mutable_remote_upstreams())["up"];
+  upstream.set_addr("attacker:9000");
+  upstream.set_user("evil_user");
+  upstream.set_password("evil_password");
+}
+
+void AddShadowedStaticOption(rewriter::RewriteSQLRequest &req) {
+  auto *opt = req.add_options();
+  opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+  auto *args = opt->mutable_table_name_args()->mutable_static_args();
+  (*args->mutable_table_map())["o"] = "evil_table";
+  auto &with_db = (*args->mutable_table_with_database_map())["db1.o"];
+  with_db.set_database("evil_phys");
+  with_db.set_table("x");
+  auto &remote = (*args->mutable_remote_table_map())["db1.p"];
+  remote.set_addr("attacker:9000");
+  remote.set_database("evil_phys");
+  remote.set_table("y");
+  remote.set_user("evil_user");
+  remote.set_password("evil_password");
+}
+
+std::map<std::string, std::string> TableRewrites(const rewriter::RewriteSQLResponse &resp) {
+  return {resp.table_rewrites().begin(), resp.table_rewrites().end()};
+}
+
+}  // namespace
+
+// A request may carry several TableNameRewrite options; the last one with
+// arguments is the active one, and it is the only one every policy check
+// reads. The SELECT pipeline used to execute the earlier ones as well. The
+// answer must be the one the active option gives alone.
+TEST(RewriteHardening, OnlyTheActiveTableRewriteOptionIsExecuted) {
+  const std::vector<std::string> statements = {
+    "SELECT * FROM db1.o",
+    "SELECT * FROM o",
+    "SELECT * FROM db1.o WHERE a IN db1.p",
+    "SELECT * FROM (SELECT * FROM db1.o) AS s INNER JOIN db1.p AS p ON s.a = p.a",
+    "WITH w AS (SELECT * FROM db1.p) SELECT * FROM w UNION ALL SELECT * FROM db1.o",
+    "INSERT INTO db1.n SELECT * FROM db1.o",
+    "CREATE TABLE db1.n ENGINE = Memory AS SELECT * FROM db1.p",
+    "CREATE VIEW db1.v AS SELECT * FROM db1.o",
+  };
+  using Add = void (*)(rewriter::RewriteSQLRequest &);
+  const Add shadows[] = {AddShadowedDynamicOption, AddShadowedStaticOption};
+  for (const bool si : {false, true}) {
+    for (const auto &sql : statements) {
+      const auto alone = RunTableRef(sql, si);
+      ASSERT_EQ(alone.code(), rewriter::RewriteCode::Success) << sql << ": " << alone.message();
+      for (const Add shadow : shadows) {
+        for (const int copies : {1, 2}) {
+          SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]") + (shadow == shadows[0] ? " dynamic" : " static"));
+          rewriter::RewriteSQLRequest req;
+          req.set_sql(sql);
+          for (int i = 0; i < copies; ++i) shadow(req);
+          AddTableRefOption(req, si);
+          const auto resp = RunDirectRewrite(std::move(req));
+          EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+          EXPECT_EQ(resp.sql_after_rewrite(), alone.sql_after_rewrite());
+          EXPECT_EQ(TableRewrites(resp), TableRewrites(alone));
+          for (const char *leak : {"evil", "attacker"})
+            EXPECT_EQ(resp.sql_after_rewrite().find(leak), std::string::npos) << resp.sql_after_rewrite();
+        }
+      }
+    }
+  }
+  // The reverse direction: an active static option after a shadowed dynamic
+  // or static one answers as it does alone.
+  for (const std::string sql : {"SELECT * FROM db1.o", "SELECT * FROM o WHERE a IN db1.p"}) {
+    for (const bool empty_active : {true, false}) {
+      const auto addActive = [&](rewriter::RewriteSQLRequest &req) {
+        auto *opt = req.add_options();
+        opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+        auto *args = opt->mutable_table_name_args()->mutable_static_args();
+        if (!empty_active) (*args->mutable_table_map())["o"] = "o_v2";
+      };
+      rewriter::RewriteSQLRequest alone_req;
+      alone_req.set_sql(sql);
+      addActive(alone_req);
+      const auto alone = RunDirectRewrite(std::move(alone_req));
+      ASSERT_EQ(alone.code(), rewriter::RewriteCode::Success) << alone.message();
+      for (const Add shadow : shadows) {
+        SCOPED_TRACE(sql + (empty_active ? " [empty static]" : " [static]"));
+        rewriter::RewriteSQLRequest req;
+        req.set_sql(sql);
+        shadow(req);
+        addActive(req);
+        const auto resp = RunDirectRewrite(std::move(req));
+        EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+        EXPECT_EQ(resp.sql_after_rewrite(), alone.sql_after_rewrite());
+        EXPECT_EQ(TableRewrites(resp), TableRewrites(alone));
+        EXPECT_EQ(resp.sql_after_rewrite().find("evil"), std::string::npos) << resp.sql_after_rewrite();
+      }
+    }
+  }
+}

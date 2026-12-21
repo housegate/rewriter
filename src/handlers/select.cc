@@ -1106,6 +1106,10 @@ DB::ASTPtr applyRewriteOptions(
   // any tables introduced by CTE inlining. Mutually exclusive with the
   // three-map state above — set the one that matches the latest option.
   std::optional<rewriter::RewriteTableDynamicArgs> last_dynamic_args;
+  // Only the option findActiveTableRewrite selects is executed: it is the one
+  // every check before this call validated. An earlier, shadowed option used
+  // to be applied as well, rewriting names under a policy nothing had checked.
+  const auto active_table_rewrite = findActiveTableRewrite(options);
   size_t cte_option_index = 0;
   PendingSelectTransforms pending_select;
   auto flushPendingSelect = [&]() {
@@ -1139,6 +1143,9 @@ DB::ASTPtr applyRewriteOptions(
       //   2. Else fall back to `dynamic_args` (lenient walk).
       //   3. Else skip silently.
       const auto &args = option.table_name_args();
+      if (args.has_static_args() ? &args.static_args() != active_table_rewrite.static_args
+                                 : !args.has_dynamic_args() || &args.dynamic_args() != active_table_rewrite.dynamic_args)
+        break;
       if (args.has_static_args()) {
         const auto &select_args = args.static_args();
         // table_name
