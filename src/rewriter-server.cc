@@ -486,7 +486,9 @@ void RewriterServiceImpl::doRewrite(
       const bool has_cte_option = std::any_of(request->options().begin(), request->options().end(), [](const auto &o) {
         return o.op() == rewriter::RewriteOp::CommonTableExprRewrite;
       });
-      if (select_tree && has_cte_option) {
+      // A statement the options do not apply to ignores them: it is answered
+      // as sent, with the other options.
+      if (has_cte_option) {
         const auto refuse = [&](rewriter::RewriteCode code, std::string message) {
           response->set_code(code);
           response->set_message(std::move(message));
@@ -505,7 +507,7 @@ void RewriterServiceImpl::doRewrite(
         std::vector<OptionBody> option_bodies;
         std::vector<std::string> failed_aliases;
         for (const auto &option : request->options()) {
-          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) continue;
+          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite || !select_tree) continue;
           std::map<std::string, DB::CommonTableExpr> cte_map;
           std::unordered_map<std::string, DB::ASTPtr> bodies;
           for (const auto &kv : option.common_table_expr_args().cte_map())
@@ -540,7 +542,7 @@ void RewriterServiceImpl::doRewrite(
         }
         // The bodies the transformer wrote into the statement.
         std::unordered_set<const DB::IAST *> in_statement;
-        for (std::vector<const DB::IAST *> stack{select_tree.get()}; !stack.empty();) {
+        for (std::vector<const DB::IAST *> stack{select_tree.get()}; !stack.empty() && select_tree;) {
           const DB::IAST *node = stack.back();
           stack.pop_back();
           in_statement.insert(node);
@@ -580,12 +582,27 @@ void RewriterServiceImpl::doRewrite(
               return refuse(rewriter::RewriteCode::UnsupportedStatement,
                             std::string(rewriter_handlers::kMetadataAccessDisabledMessage));
           }
+          auto *insert = ast->as<DB::ASTInsertQuery>();
+          // The parser copies a SELECT's trailing SETTINGS into the INSERT,
+          // and the formatter prints that copy in the header, right after a
+          // column list, where it reads back as the opaque header-SETTINGS
+          // form. Unless the caller wrote a header SETTINGS, the copy is
+          // dropped: the clause stays on the SELECT, and the nested parse
+          // copies it again as it does for the statement written by hand.
+          if (insert && insert->columns && insert->select && insert->settings_ast
+              && !rewriter_handlers::insertOpaqueQueryText(*insert, original_query)) {
+            insert->children.erase(std::remove(insert->children.begin(), insert->children.end(), insert->settings_ast),
+                                   insert->children.end());
+            insert->settings_ast = nullptr;
+          }
           std::string text = rewriter_handlers::formatAst(ast);
           // An INSERT … SELECT may carry inline data (`FROM input(…) … FORMAT
           // Values (…)`), raw bytes the formatter does not print: kept byte
-          // for byte, where the parser reads them back.
-          if (const auto *insert = ast->as<DB::ASTInsertQuery>(); insert && insert->data && insert->end > insert->data) {
-            if (!text.empty() && !std::isspace(static_cast<unsigned char>(text.back()))) text += ' ';
+          // for byte after one newline. After the format name the parser
+          // skips blanks and then one newline, so a space separator would
+          // let it eat the data's own leading blanks and first newline.
+          if (insert && insert->data && insert->end > insert->data) {
+            text += '\n';
             text.append(insert->data, static_cast<size_t>(insert->end - insert->data));
           }
           inlined.set_sql(std::move(text));

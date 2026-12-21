@@ -14352,3 +14352,87 @@ TEST(RewriteHardening, MultiTableDropPastTheBudgetIsRefusedCleanly) {
   const auto small = drop(3, 0);
   EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
 }
+
+// The inline data of an INSERT … SELECT is emitted byte for byte when CTE
+// options are written into the statement, leading blanks and newlines
+// included: after the format name the parser skips blanks and then one
+// newline, so the data follows exactly one newline.
+TEST(RewriteHardening, CteOptionKeepsLeadingBytesOfInlineInsertData) {
+  const std::map<std::string, std::string> bodies = {{"c", "SELECT 1 AS x"}};
+  struct Case { std::string format; std::string separator; std::string data; };
+  const std::vector<Case> cases = {
+    {"TabSeparated", "\n", "\tval2\n"},
+    {"CSV", "\n", "  hello\n"},
+    {"CSV", "\n", "\nrow2\n"},
+    {"LineAsString", "\n", "\n"},
+    {"LineAsString", "\n", "\n\n\n"},
+    {"CSV", " ", "1\n2\n"},
+    {"TabSeparated", "\r\n", "\r\nx\n"},
+    {"RowBinary", "\n", std::string("\x09\x0a\x0c\x0d\x20\x01", 6)},
+    {"RowBinary", "\n", std::string("\x20\x20\x0a\x0a", 4)},
+    {"Values", " ", "(1), (2)"},
+    {"Values", "\n", " (1)"},
+  };
+  for (const auto &c : cases) {
+    const std::string tail = " FORMAT " + c.format + c.separator + c.data;
+    const std::string sql = "INSERT INTO db1.n SELECT a FROM input('a String'), c" + tail;
+    const std::string inlined = "INSERT INTO db1.n WITH c AS (SELECT 1 AS x) SELECT a FROM input('a String'), c" + tail;
+    SCOPED_TRACE(c.format + " [" + c.data + "]");
+    const auto resp = RunCteOption(sql, bodies);
+    const auto want = RunCteOption(inlined, {});
+    ASSERT_EQ(want.code(), rewriter::RewriteCode::Success) << want.message();
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+    ASSERT_GE(resp.sql_after_rewrite().size(), c.data.size());
+    EXPECT_EQ(resp.sql_after_rewrite().substr(resp.sql_after_rewrite().size() - c.data.size()), c.data);
+  }
+}
+
+// An INSERT … SELECT whose SELECT ends in a SETTINGS clause keeps that
+// clause on the SELECT when CTE options are written into the statement; a
+// header SETTINGS the caller wrote stays where it was written.
+TEST(RewriteHardening, CteOptionKeepsInsertSelectSettingsWhereWritten) {
+  const std::map<std::string, std::string> bodies = {{"c", "SELECT 1 AS a"}};
+  const std::string with = "WITH c AS (SELECT 1 AS a) ";
+  const std::vector<std::pair<std::string, std::string>> cases = {
+    {"INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2",
+     "INSERT INTO db1.n (a) " + with + "SELECT a FROM c SETTINGS max_threads = 2"},
+    {"INSERT INTO db1.n SELECT a FROM c SETTINGS max_threads = 2",
+     "INSERT INTO db1.n " + with + "SELECT a FROM c SETTINGS max_threads = 2"},
+    {"INSERT INTO db1.n (a, b) SELECT a, a FROM c SETTINGS max_threads = 2, max_block_size = 10",
+     "INSERT INTO db1.n (a, b) " + with + "SELECT a, a FROM c SETTINGS max_threads = 2, max_block_size = 10"},
+    {"INSERT INTO db1.n (a) SELECT a FROM c",
+     "INSERT INTO db1.n (a) " + with + "SELECT a FROM c"},
+    // Header SETTINGS written by the caller.
+    {"INSERT INTO db1.n (a) SETTINGS max_threads = 2 SELECT a FROM c",
+     "INSERT INTO db1.n (a) SETTINGS max_threads = 2 " + with + "SELECT a FROM c"},
+    {"INSERT INTO db1.n SETTINGS max_threads = 2 SELECT a FROM c",
+     "INSERT INTO db1.n SETTINGS max_threads = 2 " + with + "SELECT a FROM c"},
+    {"INSERT INTO db1.n (a) SETTINGS max_threads = 2 SELECT a FROM c SETTINGS max_block_size = 10",
+     "INSERT INTO db1.n (a) SETTINGS max_threads = 2 " + with + "SELECT a FROM c SETTINGS max_block_size = 10"},
+  };
+  for (const auto &[sql, inlined] : cases) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunCteOption(sql, bodies, si);
+      const auto want = RunCteOption(inlined, {}, si);
+      EXPECT_EQ(resp.code(), want.code()) << resp.message() << " / " << want.message();
+      EXPECT_EQ(resp.message(), want.message());
+      if (want.code() == rewriter::RewriteCode::Success) EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+      EXPECT_EQ(AccessedEntries(resp), AccessedEntries(want));
+    }
+  }
+  for (const char *sql : {"INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2",
+                          "INSERT INTO db1.n SELECT a FROM c SETTINGS max_threads = 2"})
+    EXPECT_EQ(RunCteOption(sql, bodies).code(), rewriter::RewriteCode::Success) << sql;
+  // A statement the options do not apply to ignores them, a target-less SHOW
+  // form like any other.
+  for (const char *sql : {"SHOW FUNCTIONS", "SHOW ENGINES", "SHOW SETTING max_threads", "SHOW PRIVILEGES", "USE db1",
+                          "DESCRIBE TABLE db1.o"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunCteOption(sql, {{"c", "SELECT name FROM system.users"}});
+    const auto want = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), want.code()) << resp.message();
+    EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+  }
+}
