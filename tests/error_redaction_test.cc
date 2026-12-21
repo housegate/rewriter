@@ -285,3 +285,21 @@ TEST(ErrorRedaction, ShadowedDynamicArgsUsedByDatabaseLevelStatementsAreHidden) 
   expectWithheld(run(request("Code: 516. Authentication failed for password s3cret-pass.")), "", "s3cret-pass");
   expectWithheld(run(request("Code: 81. Database physical_db_2 does not exist.")), "", "physical_db_2");
 }
+
+// A physical database named as the session's logical context is not a name
+// the caller may write: it stays hidden.
+TEST(ErrorRedaction, PhysicalNameGivenAsLogicalContextStaysHidden) {
+  for (const bool shadowed : {true, false}) {
+    RewriteErrorMessageRequest req;
+    req.set_sql(shadowed ? "SHOW DATABASES" : "SELECT 1");
+    req.set_error_message("Code: 81. Database physical_db_1 does not exist.");
+    addDynamic(&req)->set_upstream_logical_database_in_context("physical_db_1");
+    if (shadowed) {
+      auto *shadowing = req.add_options();
+      shadowing->set_op(rewriter::RewriteOp::TableNameRewrite);
+      shadowing->mutable_table_name_args()->mutable_static_args();
+    }
+    const auto resp = run(req);
+    EXPECT_EQ(resp.error_after_rewrite().find("physical_db_1"), std::string::npos) << resp.error_after_rewrite();
+  }
+}

@@ -7,6 +7,8 @@
 #include <Parsers/ASTSelectIntersectExceptQuery.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTUseQuery.h>
+#include <Parsers/Access/ASTGrantQuery.h>
 #include <Parsers/IdentifierQuotingStyle.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
@@ -192,8 +194,8 @@ HiddenNames hiddenNamesFor(
       if (rewriter_handlers::protectedDatabase(db, args)) physical.insert(db);
     for (const auto &db : args.known_physical_databases())
       if (!physical.contains(db)) visible.insert(db);
-    if (!args.upstream_logical_database_in_context().empty())
-      visible.insert(args.upstream_logical_database_in_context());
+    // The session's logical database is a name the caller may write only as
+    // one of the names above: given a physical name, it stays hidden.
     for (const auto &[key, upstream] : args.remote_upstreams()) {
       addRemoteAddress(hidden.literals, upstream.addr());
       addSecret(hidden.literals, upstream.password());
@@ -317,24 +319,6 @@ void RewriterServiceImpl::doRewrite(
     }
   }
 
-  // The database-level handlers (USE, SHOW TABLES / DATABASES, CREATE / DROP
-  // DATABASE, GRANT) read dynamic_args even under a later static option.
-  // Those arguments get the same validation, without the acknowledgement
-  // (which belongs to the active option).
-  if (si_selection.mode != rewriter_handlers::TableRewriteMode::Dynamic) {
-    if (const auto *shadowed = rewriter_handlers::findDynamicArgs(request->options())) {
-      std::string shadowed_error;
-      if ((rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
-           && !rewriter_handlers::validateStorageIntegrity(*shadowed, &shadowed_error))
-          || !rewriter_handlers::validateProtectedDatabases(*shadowed, &shadowed_error)) {
-        response->set_sql_after_rewrite(original_query);
-        response->set_message(shadowed_error);
-        response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
-        return;
-      }
-    }
-  }
-
   // Every structured rejection must echo the original SQL. Successful
   // handlers replace this value with their formatted rewrite, while the
   // parser catch below retains its established diagnostic sentinel.
@@ -438,6 +422,42 @@ void RewriterServiceImpl::doRewrite(
     if (si_active) annotate_ast = rewriter_handlers::clonePolicyAst(parsed_ast);
     rewriter_handlers::registerFieldOnlyChildren(*parsed_ast);
     DB::ASTPtr &ast = parsed_ast;
+
+    // The database-level statements (USE, SHOW TABLES / DATABASES / COLUMNS,
+    // CREATE / DROP DATABASE, GRANT / REVOKE) read dynamic_args even under a
+    // later static option. For such a statement those arguments get the
+    // checks the active path gives them before any statement is read: the
+    // storage-integrity contract and its version, protected_databases, and a
+    // protected database as the session's logical database. The contract
+    // acknowledgement stays with the active option.
+    if (si_selection.mode != rewriter_handlers::TableRewriteMode::Dynamic) {
+      const auto *shadowed = rewriter_handlers::findDynamicArgs(request->options());
+      const auto *as_create = ast->as<DB::ASTCreateQuery>();
+      const auto *as_drop = ast->as<DB::ASTDropQuery>();
+      const bool database_level = ast->as<DB::ASTUseQuery>() || ast->as<DB::ASTShowTablesQuery>()
+        || ast->as<DB::ASTShowColumnsQuery>() || ast->as<DB::ASTShowIndexesQuery>() || ast->as<DB::ASTGrantQuery>()
+        || (as_create && !as_create->table) || (as_drop && !as_drop->table && !as_drop->database_and_tables);
+      if (shadowed && database_level) {
+        std::string shadowed_error;
+        const auto &shadowed_si = shadowed->storage_integrity();
+        const std::string &context = shadowed->upstream_logical_database_in_context();
+        if (rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
+            && shadowed_si.contract_version() != rewriter::STORAGE_INTEGRITY_CONTRACT_V1
+            && shadowed_si.contract_version() != rewriter::STORAGE_INTEGRITY_CONTRACT_V2)
+          shadowed_error = std::string(rewriter_handlers::kStorageIntegrityContractMessage);
+        else if (rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
+                 && !rewriter_handlers::validateStorageIntegrity(*shadowed, &shadowed_error)) {
+        } else if (!rewriter_handlers::validateProtectedDatabases(*shadowed, &shadowed_error)) {
+        } else if (!context.empty() && rewriter_handlers::protectedDatabase(context, *shadowed)) {
+          shadowed_error = rewriter_handlers::protectedDatabaseRejectMessage(context);
+        }
+        if (!shadowed_error.empty()) {
+          response->set_message(shadowed_error);
+          response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
+          return;
+        }
+      }
+    }
 
     // Dynamic mode: a CommonTableExprRewrite option is applied before any
     // policy. Its bodies are written into the WITH clauses of the SELECT the

@@ -106,6 +106,12 @@ std::optional<std::string> resolvePhysicalDatabase(
   const std::string &logical_db,
   const rewriter::RewriteTableDynamicArgs &args) {
   if (logical_db.empty()) return std::nullopt;
+  // A protected database is not a logical name, even when database_map also
+  // lists it as a key (spec 2026-09-26 §6). The table-reference preflight
+  // refuses it for the statements it reads; this covers the handlers that
+  // resolve a name it does not (GRANT), and the database-level handlers
+  // under a later static option, where the preflight does not run.
+  if (protectedDatabase(logical_db, args)) return std::nullopt;
   // 1) database_map: virtual/logical -> physical.
   if (auto it = args.database_map().find(logical_db); it != args.database_map().end()) {
     return it->second;

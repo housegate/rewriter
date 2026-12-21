@@ -14251,3 +14251,72 @@ TEST(RewriteHardening, AccessedTableRecordsAreBudgeted) {
   EXPECT_EQ(RunDirectRewrite(request(static_rename, false)).code(), rewriter::RewriteCode::RewriteError);
   EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(), 3000);
 }
+
+// Under a later static option the database-level statements follow the
+// shadowed dynamic_args with the checks of the active path: the contract
+// version, and protected databases as a target or as the session context.
+TEST(RewriteHardening, ShadowedDynamicArgsRefuseProtectedDatabasesAndBadContracts) {
+  using Configure = std::function<void(rewriter::RewriteTableDynamicArgs *)>;
+  const auto run = [](const std::string &sql, bool si, const Configure &configure, bool shadowed = true) {
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    configure(AddTableRefOption(req, si));
+    if (shadowed) AddEmptyStaticOption(req);
+    return RunDirectRewrite(std::move(req));
+  };
+  const Configure chained = [](auto *dyn) {
+    dyn->clear_protected_databases();
+    (*dyn->mutable_database_map())["phys"] = "phys2";
+  };
+  const Configure protected_logical = [](auto *dyn) {
+    dyn->clear_protected_databases();
+    dyn->add_protected_databases("db1");
+  };
+  struct Case { const char *sql; const Configure *configure; };
+  const std::vector<Case> cases = {
+    {"USE phys", &chained}, {"SHOW TABLES FROM phys", &chained}, {"SHOW COLUMNS FROM phys.o", &chained},
+    {"GRANT SELECT ON phys.o TO u", &chained},
+    {"USE db1", &protected_logical}, {"SHOW TABLES FROM db1", &protected_logical},
+    {"SHOW COLUMNS FROM db1.o", &protected_logical}, {"GRANT SELECT ON db1.o TO u", &protected_logical},
+    {"REVOKE SELECT ON db1.* FROM u", &protected_logical},
+  };
+  for (const auto &c : cases) {
+    for (const bool shadowed : {true, false}) {
+      SCOPED_TRACE(std::string(c.sql) + (shadowed ? " [shadowed]" : " [active]"));
+      const auto resp = run(c.sql, false, *c.configure, shadowed);
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+    }
+  }
+  // A protected name as the session's logical database.
+  for (const char *context : {"phys", "hg_safe"}) {
+    const Configure in_context = [context](auto *dyn) { dyn->set_upstream_logical_database_in_context(context); };
+    for (const char *sql : {"SHOW TABLES", "SHOW DATABASES", "CREATE DATABASE db2", "GRANT SELECT ON o TO u", "USE db1"}) {
+      SCOPED_TRACE(std::string(sql) + " ctx=" + context);
+      const auto resp = run(sql, false, in_context);
+      EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      // As the active path answers.
+      EXPECT_NE(run(sql, false, in_context, /*shadowed=*/false).code(), rewriter::RewriteCode::Success);
+    }
+  }
+  // The storage-integrity contract version is checked for the shadowed
+  // arguments a database-level statement reads; a statement that does not
+  // read them is not affected.
+  const Configure bad_version = [](auto *dyn) {
+    dyn->mutable_storage_integrity()->set_contract_version(rewriter::STORAGE_INTEGRITY_CONTRACT_UNSPECIFIED);
+  };
+  for (const char *sql : {"USE db1", "SHOW TABLES", "GRANT SELECT ON db1.o TO u", "CREATE DATABASE db7"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = run(sql, true, bad_version);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::InvalidRewriteRequest) << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.message(), std::string(rewriter_handlers::kStorageIntegrityContractMessage));
+    EXPECT_EQ(resp.message(), run(sql, true, bad_version, /*shadowed=*/false).message());
+  }
+  EXPECT_EQ(run("SELECT 1", true, bad_version).code(), rewriter::RewriteCode::Success);
+  // Ordinary statements under valid shadowed arguments still pass.
+  const Configure none = [](auto *) {};
+  for (const bool si : {false, true}) {
+    EXPECT_EQ(run("USE db1", si, none).sql_after_rewrite(), "USE phys");
+    EXPECT_EQ(run("SHOW TABLES", si, none).code(), rewriter::RewriteCode::Success);
+    EXPECT_EQ(run("GRANT SELECT ON db1.o TO u", si, none).code(), rewriter::RewriteCode::Success);
+  }
+}
