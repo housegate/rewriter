@@ -13754,3 +13754,37 @@ TEST(RewriteHardening, CteBodyPassesShareTheRequestBudget) {
     EXPECT_EQ(RunCteOption(sql, bodies(5)).code(), rewriter::RewriteCode::Success);
   }
 }
+
+// A SETTINGS clause inside an INSERT VALUES row's subquery is judged like one
+// in the statement.
+TEST(RewriteHardening, ValuesRowQuerySettingsAreChecked) {
+  for (const std::string row : {
+         "((SELECT 1 SETTINGS s3_allow_server_credentials_in_user_queries))",
+         "((SELECT 1 SETTINGS s3_allow_server_credentials_in_user_queries = 1))",
+         "((SELECT 1 SETTINGS custom.a = 1))",
+         "((SELECT 1 SETTINGS max_threads = [1, 2]))",
+         "((SELECT 1 SETTINGS enable_analyzer = 0))",
+         "((SELECT 1 SETTINGS additional_result_filter = 'x = 1'))",
+         "((SELECT 1 SETTINGS max_threads = DEFAULT, custom.b = DEFAULT))",
+       }) {
+    for (const std::string prefix : {"INSERT INTO db1.o VALUES ", "INSERT INTO db1.o (a) VALUES (1), ",
+                                     "INSERT INTO db1.o FORMAT Values "}) {
+      for (const bool si : {false, true}) {
+        const std::string sql = prefix + row;
+        SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+        const auto resp = RunTableRef(sql, si);
+        EXPECT_EQ(resp.code(), rewriter::RewriteCode::UnsupportedStatement) << resp.message();
+        EXPECT_EQ(resp.sql_after_rewrite(), sql);
+      }
+    }
+  }
+  // Table reads and join forms in a row stay refused in both states.
+  for (const char *sql : {"INSERT INTO db1.o VALUES ((SELECT 1 FROM db1.p NATURAL JOIN db1.q))",
+                          "INSERT INTO db1.o VALUES ((SELECT 1 FROM db1.p AS x LOCAL JOIN db1.q AS y ON 1))"})
+    for (const bool si : {false, true})
+      EXPECT_NE(RunTableRef(sql, si).code(), rewriter::RewriteCode::Success) << sql;
+  for (const bool si : {false, true}) {
+    const auto plain = RunTableRef("INSERT INTO db1.o VALUES ((SELECT 1 SETTINGS max_threads = 1))", si);
+    EXPECT_EQ(plain.code(), rewriter::RewriteCode::Success) << plain.message();
+  }
+}

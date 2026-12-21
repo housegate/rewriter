@@ -2118,6 +2118,11 @@ bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *re
                          const std::string *sql) {
   std::vector<const DB::ASTSetQuery *> clauses;
   collectQuerySettings(*ast, clauses);
+  // A SETTINGS clause in a subquery of an INSERT VALUES row is a query-level
+  // clause too; the rows are parsed apart from the statement.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) collectQuerySettings(*row, clauses);
   // The tokens are read even when the AST holds no settings clause: a
   // SETTINGS list in the data tail of `INSERT … VALUES (…) SETTINGS …` is
   // raw text to ClickHouse's parser but a clause to rewriter-go's.
