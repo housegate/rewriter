@@ -13731,3 +13731,26 @@ TEST(RewriteHardening, TableRewriteExpansionIsBudgeted) {
   EXPECT_EQ(renamed.code(), rewriter::RewriteCode::Success) << renamed.message();
   EXPECT_EQ(count(renamed.sql_after_rewrite(), "phys.`db1.o`"), many_calls);
 }
+
+// The expansion budget is the request's: the rewrite pass that checks each
+// CommonTableExprRewrite body draws on the same budget as the statement, so
+// many bodies cannot each spend a budget of their own.
+TEST(RewriteHardening, CteBodyPassesShareTheRequestBudget) {
+  std::string body = "SELECT 1 FROM system.tables";
+  for (int i = 1; i < 100; ++i) body += ", system.tables";
+  const auto bodies = [&](int count) {
+    std::map<std::string, std::string> out;
+    for (int i = 0; i < count; ++i) out["b" + std::to_string(i)] = body;
+    return out;
+  };
+  // 300 bodies of 100 references each: one budget admits about 12,000.
+  for (const char *sql : {"SELECT 1", "SELECT * FROM b0", "INSERT INTO db1.n SELECT * FROM b0"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunCteOption(sql, bodies(300));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::RewriteError) << resp.sql_after_rewrite().size();
+    EXPECT_EQ(resp.message(), "rewritten query exceeds maximum supported size");
+    EXPECT_EQ(resp.sql_after_rewrite(), sql);
+    // A few bodies stay inside it.
+    EXPECT_EQ(RunCteOption(sql, bodies(5)).code(), rewriter::RewriteCode::Success);
+  }
+}

@@ -236,7 +236,12 @@ void RewriterServiceImpl::doRewrite(
 
   // What the table rewrites of this request may add to the statement
   // (handlers/common.h); checked on a would-be Success below.
-  rewriter_error::WorkBudget expansion_budget(rewriter_handlers::kMaxRewriteExpansionBytes);
+  // The pass that checks a CommonTableExprRewrite body re-enters this
+  // function on the same thread: it draws on the budget already installed,
+  // so a request has one budget however many bodies it carries.
+  rewriter_error::WorkBudget own_expansion_budget(rewriter_handlers::kMaxRewriteExpansionBytes);
+  rewriter_error::WorkBudget &expansion_budget = rewriter_handlers::rewrite_expansion_budget
+    ? *rewriter_handlers::rewrite_expansion_budget : own_expansion_budget;
   const rewriter_handlers::RewriteExpansionBudgetScope expansion_scope(&expansion_budget);
 
   // RewriteSQLRequest.refuse_metadata_access (handlers/metadata_access.h).
