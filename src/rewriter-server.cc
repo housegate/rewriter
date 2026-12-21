@@ -234,6 +234,11 @@ void RewriterServiceImpl::doRewrite(
     }
   } _access_log{sql_id, response, t0, original_query.size()};
 
+  // What the table rewrites of this request may add to the statement
+  // (handlers/common.h); checked on a would-be Success below.
+  rewriter_error::WorkBudget expansion_budget(rewriter_handlers::kMaxRewriteExpansionBytes);
+  const rewriter_handlers::RewriteExpansionBudgetScope expansion_scope(&expansion_budget);
+
   // RewriteSQLRequest.refuse_metadata_access (handlers/metadata_access.h).
   // Acknowledged before any exit path, so the caller can tell an engine that
   // honours the flag from one that silently ignores it.
@@ -498,6 +503,15 @@ void RewriterServiceImpl::doRewrite(
       response->set_code(code);
       response->set_message(message);
     };
+    // A rewrite that spent its expansion budget stopped part-way, and its
+    // output is not the statement's rewrite. The output is capped as well: a
+    // handler's formatting stays within a small multiple of what it was given.
+    if (response->code() == rewriter::RewriteCode::Success
+        && (expansion_budget.exhausted()
+            || response->sql_after_rewrite().size()
+                 > 4 * requestSqlBytes(original_query, request->options()) + rewriter_handlers::kMaxRewriteExpansionBytes))
+      refuseAcceptedStatement(rewriter::RewriteCode::RewriteError,
+                              std::string(rewriter_handlers::kRewrittenQueryTooLargeMessage));
     if (refuse_settings && response->code() == rewriter::RewriteCode::Success)
       refuseAcceptedStatement(settings_refusal.code(), settings_refusal.message());
     if (refuse_unrewritten_in_operand && response->code() == rewriter::RewriteCode::Success)

@@ -150,8 +150,12 @@ void ASTReplaceTransformer::transform(ASTPtr &ast) const {
       auto origin_alias = identifier->tryGetAlias();
       const auto plan = planTableRewrite(
         origin_table_name, table_name_map, remote_table_map, table_with_database_map);
+      // Each rewrite charges the bytes it adds to the request's expansion
+      // budget (handlers/common.h); once it is spent the reference is left as
+      // written and the request is refused.
       switch (plan.kind) {
       case TableRewriteKind::Rename: {
+        if (!rewriter_handlers::chargeRewriteExpansion(plan.table.size() + origin_table_name.size())) break;
         identifier->setShortName(plan.table);
         if (origin_alias != "") {
           identifier->setAlias(origin_alias);
@@ -164,6 +168,11 @@ void ASTReplaceTransformer::transform(ASTPtr &ast) const {
       case TableRewriteKind::Remote: {
         // use remote() function to replace table identifier
         const auto &remote_table = plan.remote;
+        if (!rewriter_handlers::chargeRewriteExpansion(
+              remote_table.addr.size() + remote_table.database_name.size() + remote_table.table_name.size()
+              + remote_table.user_name.size() + remote_table.password.size() + origin_table_name.size()
+              + rewriter_handlers::kRemoteCallNodes * rewriter_handlers::kRewriteExpansionNodeBytes))
+          break;
         auto addr = makeRewriterAST<ASTLiteral>(remote_table.addr);
         auto database_name = makeRewriterAST<ASTLiteral>(remote_table.database_name);
         auto table_name = makeRewriterAST<ASTLiteral>(remote_table.table_name);
@@ -183,6 +192,8 @@ void ASTReplaceTransformer::transform(ASTPtr &ast) const {
         break;
       }
       case TableRewriteKind::WithDatabase: {
+        if (!rewriter_handlers::chargeRewriteExpansion(plan.db.size() + plan.table.size() + origin_table_name.size()))
+          break;
         if (plan.db.empty()) {
           identifier->setShortName(plan.table);
         } else {

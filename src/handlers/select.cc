@@ -479,9 +479,27 @@ void doTableNameRewrite(
 // re-walk would wrap the derived table's own `FROM system.<t>` a second
 // time. The set holds the nodes themselves, so no injected address can be
 // reused while it lives, and it lives only for one applyRewriteOptions call.
+//
+// It also holds the derived tables the call parsed, one per table: a
+// reference gets a clone, so a statement naming one table many times does
+// not generate and parse the same SQL once per reference.
+struct DerivedTableTemplate {
+  DB::ASTPtr subquery;
+  uint64_t cost = 0;  // charged to the expansion budget per reference
+};
+
+size_t countAstNodes(const DB::IAST &node) {
+  size_t count = 1;
+  for (const auto &child : node.children)
+    if (child) count += countAstNodes(*child);
+  return count;
+}
+
 struct InjectedSystemTenantTables {
   std::vector<DB::ASTPtr> nodes;
   std::unordered_set<const DB::IAST *> addresses;
+  std::unordered_map<std::string, DerivedTableTemplate> system_templates;
+  std::unordered_map<const rewriter::StorageIntegrityArgs::Table *, DerivedTableTemplate> storage_integrity_templates;
 };
 thread_local InjectedSystemTenantTables *injected_system_tenant_tables = nullptr;
 
@@ -506,14 +524,53 @@ bool isInjectedSystemTenantTable(const DB::IAST *node) {
 // Step 2 (housegate/housegate#218): the derived table that serves a read of
 // a class (c) system table, recorded as injected. Nothing goes into
 // table_rewrites: the table read is unchanged.
+// A copy of the derived table `build` parses for `key`, charged to the
+// request's expansion budget; null once that budget is spent (the caller
+// leaves its node untouched and doRewrite refuses the request).
+template <typename Key, typename Build>
+DB::ASTPtr derivedTableCopy(std::unordered_map<Key, DerivedTableTemplate> *templates, const Key &key, Build &&build) {
+  DerivedTableTemplate uncached;
+  DerivedTableTemplate &entry = templates ? (*templates)[key] : uncached;
+  if (!entry.subquery) {
+    entry.subquery = build();
+    entry.cost = formatAst(entry.subquery).size() + kRewriteExpansionNodeBytes * countAstNodes(*entry.subquery);
+  }
+  if (!chargeRewriteExpansion(entry.cost)) return nullptr;
+  return entry.subquery->clone();
+}
+
+// The derived safe / unsafe read of a storage-integrity table.
+DB::ASTPtr storageIntegrityDerivedTableCopy(const rewriter::StorageIntegrityArgs::Table &table,
+                                            const rewriter::StorageIntegrityArgs &args) {
+  return derivedTableCopy(
+    injected_system_tenant_tables ? &injected_system_tenant_tables->storage_integrity_templates : nullptr, &table,
+    [&] { return buildStorageIntegrityDerivedTable(table, args); });
+}
+
 DB::ASTPtr injectSystemTenantDerivedTable(const std::string &table,
                                           const rewriter::RewriteTableDynamicArgs &args) {
-  DB::ASTPtr subquery = buildSystemTenantDerivedTable(table, args);
+  DB::ASTPtr subquery = derivedTableCopy(
+    injected_system_tenant_tables ? &injected_system_tenant_tables->system_templates : nullptr, table,
+    [&] { return buildSystemTenantDerivedTable(table, args); });
+  if (!subquery) return nullptr;
   if (injected_system_tenant_tables) {
     injected_system_tenant_tables->nodes.push_back(subquery);
     injected_system_tenant_tables->addresses.insert(subquery.get());
   }
   return subquery;
+}
+
+// What a resolved name charges to the expansion budget where it replaces a
+// reference written as `written` (the alias it keeps): the physical name,
+// and the remote() call of a remote upstream.
+uint64_t dynamicRewriteBytes(const DynamicRewriteOutcome &outcome, const std::string &written) {
+  return outcome.physical_db.size() + outcome.new_table.size() + outcome.remote_addr.size()
+    + outcome.remote_user.size() + outcome.remote_password.size() + written.size()
+    + (outcome.status == DynamicRewriteStatus::OkRemote ? kRemoteCallNodes * kRewriteExpansionNodeBytes : 0);
+}
+
+bool dynamicRewriteResolved(const DynamicRewriteOutcome &outcome) {
+  return outcome.status == DynamicRewriteStatus::OK || outcome.status == DynamicRewriteStatus::OkRemote;
 }
 
 // `first_unresolved`, when set, receives the refusal message of the first
@@ -562,15 +619,23 @@ void dynamicRewriteWalk(
         // A class (c) system table is read through its tenant-filtered
         // derived table (step 2, housegate/housegate#218).
         if (const auto system_table = systemTenantTable(origin_db, origin_table)) {
-          if (!check_only) operand = injectSystemTenantDerivedTable(*system_table, args);
+          if (!check_only) {
+            if (auto derived = injectSystemTenantDerivedTable(*system_table, args)) operand = derived;
+          }
         } else if (auto hit = lookupStorageIntegrity(origin_db, origin_table, args)) {
-          if (!check_only) operand = buildStorageIntegrityDerivedTable(*hit->table, args.storage_integrity());
+          if (!check_only) {
+            if (auto derived = storageIntegrityDerivedTableCopy(*hit->table, args.storage_integrity()))
+              operand = derived;
+          }
           if (out_table_rewrites)
             (*out_table_rewrites)[origin_full_name] = hit->table->safe_table();
         } else {
           const auto outcome = applyDynamicRewrite(origin_db, origin_table, args, "IN");
           if (check_only) {
             if (outcome.status == DynamicRewriteStatus::InvalidRequest) noteUnresolved(origin_db, origin_table);
+          } else if (dynamicRewriteResolved(outcome)
+                     && !chargeRewriteExpansion(dynamicRewriteBytes(outcome, origin_full_name))) {
+            // The expansion budget is spent: the request is refused.
           } else if (outcome.status == DynamicRewriteStatus::OK) {
             operand = DB::makeRewriterAST<DB::ASTIdentifier>(
               std::vector<std::string>{outcome.physical_db, outcome.new_table});
@@ -623,6 +688,7 @@ void dynamicRewriteWalk(
         if (const auto system_table = systemTenantTable(origin_db, origin_table)) {
           if (check_only) return;
           auto subquery = injectSystemTenantDerivedTable(*system_table, args);
+          if (!subquery) return;
           table_expression->children.clear();
           table_expression->database_and_table_name = nullptr;
           table_expression->table_function = nullptr;
@@ -637,8 +703,9 @@ void dynamicRewriteWalk(
           // Spec G: the SI physical mapping wins over database_map and remote
           // routing. Replace only the table node and never descend into the
           // synthesized hg_safe/hg_unsafe surface.
-          auto subquery = buildStorageIntegrityDerivedTable(
+          auto subquery = storageIntegrityDerivedTableCopy(
             *hit->table, args.storage_integrity());
+          if (!subquery) return;
           table_expression->children.clear();
           table_expression->database_and_table_name = nullptr;
           table_expression->table_function = nullptr;
@@ -657,6 +724,8 @@ void dynamicRewriteWalk(
           if (outcome.status == DynamicRewriteStatus::InvalidRequest) noteUnresolved(origin_db, origin_table);
           return;
         }
+        if (dynamicRewriteResolved(outcome)
+            && !chargeRewriteExpansion(dynamicRewriteBytes(outcome, origin_full_name))) return;
         if (outcome.status == DynamicRewriteStatus::OK) {
           identifier->resetTable(outcome.physical_db, outcome.new_table);
           if (!origin_alias.empty()) {

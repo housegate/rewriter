@@ -13629,3 +13629,105 @@ TEST(RewriteHardening, CteOptionBodiesAnswerToTheStatementPolicy) {
   EXPECT_EQ(skipped.failed_cte_aliases(0), "bad");
   EXPECT_EQ(skipped.sql_after_rewrite(), "WITH c AS (SELECT a FROM phys.`db1.o` AS `db1.o`) SELECT * FROM c");
 }
+
+// A flat FROM list names a table every few bytes. Each reference to a
+// storage-integrity table, a tenant-filtered system table or a remote-mapped
+// table expands into a derived table or a remote() call; the expansion is
+// budgeted per request, and a request that spends the budget is refused
+// instead of building an output hundreds of times its size.
+TEST(RewriteHardening, TableRewriteExpansionIsBudgeted) {
+  const auto repeated = [](const std::string &head, const std::string &table, size_t count) {
+    std::string sql = head + table;
+    for (size_t i = 1; i < count; ++i) sql += ", " + table;
+    return sql;
+  };
+  const auto count = [](const std::string &text, const std::string &needle) {
+    size_t n = 0;
+    for (size_t pos = text.find(needle); pos != std::string::npos; pos = text.find(needle, pos + needle.size())) ++n;
+    return n;
+  };
+  const std::string too_large = "rewritten query exceeds maximum supported size";
+  const size_t few = 300;
+  const size_t many = 20000;        // derived tables: about 12,000 fit
+  const size_t many_calls = 60000;  // remote() calls: about 35,000 fit
+
+  struct Shape { std::string head; std::string table; bool si; std::string marker; };
+  const std::vector<Shape> shapes = {
+    {"SELECT 1 FROM ", "system.tables", false, "FROM system.tables WHERE"},
+    {"SELECT 1 FROM ", "system.parts", true, "FROM system.parts WHERE"},
+    {"SELECT 1 FROM ", "db1.t", true, "FROM hg_safe.db1__t"},
+    {"SELECT 1 FROM ", "t", true, "FROM hg_safe.db1__t"},
+    {"INSERT INTO db1.n SELECT 1 FROM ", "system.tables", false, "FROM system.tables WHERE"},
+    {"CREATE VIEW db1.v AS SELECT 1 FROM ", "system.tables", false, "FROM system.tables WHERE"},
+  };
+  for (const auto &shape : shapes) {
+    SCOPED_TRACE(shape.head + shape.table);
+    // A statement that names the table a few hundred times is rewritten at
+    // every reference.
+    const auto small = RunTableRef(repeated(shape.head, shape.table, few), shape.si);
+    EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
+    EXPECT_EQ(count(small.sql_after_rewrite(), shape.marker) % few, 0u);
+    EXPECT_GE(count(small.sql_after_rewrite(), shape.marker), few);
+    const std::string sql = repeated(shape.head, shape.table, many);
+    ASSERT_LT(sql.size(), 4u * 1024u * 1024u);
+    const auto large = RunTableRef(sql, shape.si);
+    EXPECT_EQ(large.code(), rewriter::RewriteCode::RewriteError) << large.sql_after_rewrite().size();
+    EXPECT_EQ(large.message(), too_large);
+    EXPECT_EQ(large.sql_after_rewrite(), sql);
+    EXPECT_TRUE(large.table_rewrites().empty());
+  }
+
+  // An IN operand naming the table is expanded the same way.
+  {
+    std::string sql = "SELECT 1 FROM db1.o WHERE a IN system.tables";
+    for (size_t i = 1; i < 1000; ++i) sql += " OR a IN system.tables";
+    const auto small = RunTableRef(sql);
+    EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
+    EXPECT_EQ(count(small.sql_after_rewrite(), "FROM system.tables WHERE"), 1000u);
+    for (size_t i = 1000; i < many; ++i) sql += " OR a IN system.tables";
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::RewriteError) << resp.sql_after_rewrite().size();
+    EXPECT_EQ(resp.message(), too_large);
+  }
+
+  // A table mapped to a remote upstream becomes a remote() call per
+  // reference, in dynamic and in static mode.
+  const auto remoteRequest = [&](size_t references, bool dynamic) {
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(repeated("SELECT 1 FROM ", dynamic ? "db1.r" : "r", references));
+    auto *opt = req.add_options();
+    opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+    if (dynamic) {
+      auto *dyn = opt->mutable_table_name_args()->mutable_dynamic_args();
+      (*dyn->mutable_database_map())["db1"] = "phys";
+      (*dyn->mutable_logical_database_to_remote_upstream_index())["db1"] = "up";
+      auto &upstream = (*dyn->mutable_remote_upstreams())["up"];
+      upstream.set_addr("upstream:9000");
+      upstream.set_user("reader");
+      upstream.set_password("password");
+    } else {
+      auto &remote = (*opt->mutable_table_name_args()->mutable_static_args()->mutable_remote_table_map())["r"];
+      remote.set_addr("upstream:9000");
+      remote.set_database("phys");
+      remote.set_table("r");
+      remote.set_user("reader");
+      remote.set_password("password");
+    }
+    return req;
+  };
+  for (const bool dynamic : {true, false}) {
+    SCOPED_TRACE(dynamic ? "dynamic remote" : "static remote");
+    const auto small = RunDirectRewrite(remoteRequest(few, dynamic));
+    EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
+    EXPECT_EQ(count(small.sql_after_rewrite(), "remote('upstream:9000'"), few);
+    const auto large = RunDirectRewrite(remoteRequest(many_calls, dynamic));
+    EXPECT_EQ(large.code(), rewriter::RewriteCode::RewriteError) << large.sql_after_rewrite().size();
+    EXPECT_EQ(large.message(), too_large);
+  }
+
+  // Plain renames add no nodes: the same number of ordinary references is
+  // well inside the budget.
+  const auto renamed = RunTableRef(repeated("SELECT 1 FROM ", "db1.o", many_calls));
+  EXPECT_EQ(renamed.code(), rewriter::RewriteCode::Success) << renamed.message();
+  EXPECT_EQ(count(renamed.sql_after_rewrite(), "phys.`db1.o`"), many_calls);
+}
