@@ -22,6 +22,8 @@
 #include <set>
 #include <sstream>
 #include <algorithm>
+#include <cctype>
+#include <unordered_set>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -469,6 +471,18 @@ void RewriterServiceImpl::doRewrite(
           response->set_code(code);
           response->set_message(std::move(message));
         };
+        const auto unsupported = [&] {
+          refuse(rewriter::RewriteCode::UnsupportedStatement, std::string(rewriter_handlers::kUnsupportedStatementMessage));
+        };
+        // Every option body must be a SELECT, referenced or not: anything
+        // else is a malformed option. Only a body the statement references
+        // is written into it, and only those are judged.
+        struct OptionBody {
+          std::string sql;
+          DB::ASTPtr ast;
+          bool source_refused = false;  // a literal fold or `NOT (…)` precedence in its text
+        };
+        std::vector<OptionBody> option_bodies;
         std::vector<std::string> failed_aliases;
         for (const auto &option : request->options()) {
           if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) continue;
@@ -493,11 +507,10 @@ void RewriterServiceImpl::doRewrite(
               return refuse(rewriter::RewriteCode::InvalidRewriteRequest,
                             "common table expression \"" + alias + "\" is not a SELECT query");
             const auto body_folds = rewriter_handlers::planLiteralFolds(body, cte.sql);
-            if (body_folds.refuse || !body_folds.folds.empty()
-                || rewriter_handlers::notCallPrecedenceDiverges(body, cte.sql))
-              return refuse(rewriter::RewriteCode::UnsupportedStatement,
-                            std::string(rewriter_handlers::kUnsupportedStatementMessage));
+            const bool source_refused = body_folds.refuse || !body_folds.folds.empty()
+              || rewriter_handlers::notCallPrecedenceDiverges(body, cte.sql);
             rewriter_handlers::registerFieldOnlyChildren(*body);
+            option_bodies.push_back({cte.sql, body, source_refused});
             bodies.emplace(alias, std::move(body));
           }
           DB::ASTRewriteCTETransformer transformer;
@@ -505,18 +518,70 @@ void RewriterServiceImpl::doRewrite(
           transformer.setCTEMap(cte_map);
           transformer.transform(select_tree);
         }
-        if (refuse_literal_fold || refuse_not_precedence || rewriter_handlers::columnDeclarationHasSettings(ast)
-            || rewriter_handlers::hasIdentifierQueryParameter(ast))
-          return refuse(rewriter::RewriteCode::UnsupportedStatement,
-                        std::string(rewriter_handlers::kUnsupportedStatementMessage));
+        // The bodies the transformer wrote into the statement.
+        std::unordered_set<const DB::IAST *> in_statement;
+        for (std::vector<const DB::IAST *> stack{select_tree.get()}; !stack.empty();) {
+          const DB::IAST *node = stack.back();
+          stack.pop_back();
+          in_statement.insert(node);
+          for (const auto &child : node->children)
+            if (child) stack.push_back(child.get());
+        }
+        std::erase_if(option_bodies, [&](const OptionBody &body) { return !in_statement.contains(body.ast.get()); });
+
+        RewriteSQLResponse source_settings;
+        bool source_settings_refused = false;
         RewriteSQLRequest inlined;
-        inlined.set_sql(rewriter_handlers::formatAst(ast));
         inlined.set_refuse_metadata_access(refuse_metadata);
         for (const auto &option : request->options())
           if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) *inlined.add_options() = option;
+        if (option_bodies.empty()) {
+          // Nothing was written into the statement: it is answered as sent.
+          inlined.set_sql(original_query);
+        } else {
+          // The checks that read a source spelling run on the texts as
+          // written, the statement's and each inlined body's: the formatted
+          // statement would show them a normalised one.
+          if (refuse_literal_fold || refuse_not_precedence || rewriter_handlers::columnDeclarationHasSettings(ast)
+              || rewriter_handlers::hasIdentifierQueryParameter(ast))
+            return unsupported();
+          // The settings scan is applied to a would-be Success, like the
+          // other refusals decided on the source: a refusal the handlers
+          // issue for the same statement keeps its accessed tables.
+          source_settings_refused = rewriter_handlers::rejectQuerySettings(ast, &source_settings, &original_query);
+          if (refuse_metadata && rewriter_handlers::readsMetadata(ast, original_query))
+            return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                          std::string(rewriter_handlers::kMetadataAccessDisabledMessage));
+          for (const auto &body : option_bodies) {
+            if (body.source_refused) return unsupported();
+            if (!source_settings_refused)
+              source_settings_refused = rewriter_handlers::rejectQuerySettings(body.ast, &source_settings, &body.sql);
+            if (refuse_metadata && rewriter_handlers::readsMetadata(body.ast, body.sql))
+              return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                            std::string(rewriter_handlers::kMetadataAccessDisabledMessage));
+          }
+          std::string text = rewriter_handlers::formatAst(ast);
+          // An INSERT … SELECT may carry inline data (`FROM input(…) … FORMAT
+          // Values (…)`), raw bytes the formatter does not print: kept byte
+          // for byte, where the parser reads them back.
+          if (const auto *insert = ast->as<DB::ASTInsertQuery>(); insert && insert->data && insert->end > insert->data) {
+            if (!text.empty() && !std::isspace(static_cast<unsigned char>(text.back()))) text += ' ';
+            text.append(insert->data, static_cast<size_t>(insert->end - insert->data));
+          }
+          inlined.set_sql(std::move(text));
+        }
         RewriteSQLResponse inlined_response;
         doRewrite(&inlined, &inlined_response);
         response->CopyFrom(inlined_response);
+        if (source_settings_refused && response->code() == rewriter::RewriteCode::Success) {
+          response->clear_statement_type();
+          response->clear_table_rewrites();
+          response->clear_database_rewrites();
+          response->clear_original_accessed_tables();
+          response->clear_privileges_deltas();
+          response->set_code(source_settings.code());
+          response->set_message(source_settings.message());
+        }
         for (const auto &alias : failed_aliases) response->add_failed_cte_aliases(alias);
         if (response->code() != rewriter::RewriteCode::Success) response->set_sql_after_rewrite(original_query);
         // The nested pass annotated its own refusal.

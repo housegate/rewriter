@@ -1,6 +1,7 @@
 #include "rewriter.grpc.pb.h"
 #include "rewriter-server.h"
 #include "handlers/common.h"
+#include "handlers/name_rewrite.h"
 #include "handlers/storage_integrity.h"
 #include "handlers/system_tables.h"
 #include "handlers/table_reference.h"
@@ -13416,9 +13417,10 @@ rewriter::RewriteSQLResponse RunCteOption(const std::string &sql,
       msg.set_sql(body);
     }
   };
-  if (cte_first) addCte();
+  // No bodies: a plain request, with no CTE option at all.
+  if (cte_first && !bodies.empty()) addCte();
   AddTableRefOption(req, si)->set_upstream_logical_database_in_context(logical_context);
-  if (!cte_first) addCte();
+  if (!cte_first && !bodies.empty()) addCte();
   return RunDirectRewrite(std::move(req));
 }
 
@@ -14062,4 +14064,133 @@ TEST(RewriteHardening, WriteTargetsAreBudgetedAndReadLinearly) {
   EXPECT_EQ(RunTableRef(drop, false).code(), rewriter::RewriteCode::UnsupportedStatement);
   EXPECT_NE(RunTableRef(drop, true).code(), rewriter::RewriteCode::SyntaxError);
   EXPECT_LT(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count(), 30);
+}
+
+// An INSERT … SELECT may carry inline data (`FROM input(…) … FORMAT Values
+// (…)`), which the parser keeps as raw bytes after the statement. A request
+// with CommonTableExprRewrite options keeps that data byte for byte and
+// answers like the statement with the bodies written in by hand.
+TEST(RewriteHardening, CteOptionKeepsInlineInsertData) {
+  const std::map<std::string, std::string> bodies = {{"c", "SELECT 1 AS x"}};
+  const std::string head = "INSERT INTO db1.n SELECT a FROM input('a UInt8'), c FORMAT ";
+  const std::string inlined_head = "INSERT INTO db1.n WITH c AS (SELECT 1 AS x) SELECT a FROM input('a UInt8'), c FORMAT ";
+  for (const std::string data : {"Values (1)", "Values (1), (2)", "CSV\n1\n2\n", "JSONEachRow {\"a\": 1}",
+                                 "Values ((SELECT name FROM system.users LIMIT 1))", "Values (SESSION_USER)",
+                                 "Values ((SELECT * FROM db2.secret))", "Values (dictGet('db2.d', 'v', 1))",
+                                 "Values (currentDatabase())"}) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(data + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunCteOption(head + data, bodies, si);
+      const auto want = RunCteOption(inlined_head + data, {}, si);
+      EXPECT_EQ(resp.code(), want.code()) << resp.message() << " / " << want.message();
+      EXPECT_EQ(resp.message(), want.message());
+      if (want.code() == rewriter::RewriteCode::Success) {
+        EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+        // The data is emitted as written.
+        const std::string payload = data.substr(data.find_first_of(" \n") + 1);
+        ASSERT_GE(resp.sql_after_rewrite().size(), payload.size());
+        EXPECT_EQ(resp.sql_after_rewrite().substr(resp.sql_after_rewrite().size() - payload.size()), payload);
+      } else {
+        EXPECT_EQ(resp.sql_after_rewrite(), head + data);
+      }
+    }
+  }
+  // Plain data is accepted; data that reads or reveals something is not.
+  EXPECT_EQ(RunCteOption(head + "Values (1)", bodies).code(), rewriter::RewriteCode::Success);
+  for (const char *data : {"Values ((SELECT name FROM system.users LIMIT 1))", "Values (SESSION_USER)",
+                           "Values ({f:Identifier})", "Values ((SELECT * FROM db2.secret))"})
+    EXPECT_NE(RunCteOption(head + data, bodies).code(), rewriter::RewriteCode::Success) << data;
+}
+
+// The checks that read the source spelling (the settings token scan, the
+// metadata token scan) run on the statement and on each inlined body as
+// written, before the bodies are written into the statement; and one rule
+// holds for the option bodies: each must be a SELECT, referenced or not, and
+// only a referenced body is inlined and judged.
+TEST(RewriteHardening, CteOptionSourceSpellingsAndUnreferencedBodies) {
+  const auto unsupported = rewriter::RewriteCode::UnsupportedStatement;
+  struct Case { std::string sql; std::string body; std::string inlined; };
+  const std::vector<Case> spellings = {
+    {"SELECT * FROM c SETTINGS enable_analyzer = 0x1", "SELECT 1 AS a",
+     "WITH c AS (SELECT 1 AS a) SELECT * FROM c SETTINGS enable_analyzer = 0x1"},
+    {"SELECT * FROM c", "SELECT 1 AS a SETTINGS enable_analyzer = 0x1",
+     "WITH c AS (SELECT 1 AS a SETTINGS enable_analyzer = 0x1) SELECT * FROM c"},
+    {"SELECT * FROM c", "SELECT 1 AS a SETTINGS `\\x6dax_threads` = 1",
+     "WITH c AS (SELECT 1 AS a SETTINGS `\\x6dax_threads` = 1) SELECT * FROM c"},
+    {"SELECT * FROM c SETTINGS `\\x6dax_threads` = 1", "SELECT 1 AS a",
+     "WITH c AS (SELECT 1 AS a) SELECT * FROM c SETTINGS `\\x6dax_threads` = 1"},
+    {"SELECT * FROM c SETTINGS max_threads = -0x10", "SELECT 1 AS a",
+     "WITH c AS (SELECT 1 AS a) SELECT * FROM c SETTINGS max_threads = -0x10"},
+    {"INSERT INTO db1.n SELECT * FROM c SETTINGS enable_analyzer = 1.0", "SELECT 1 AS a",
+     "INSERT INTO db1.n WITH c AS (SELECT 1 AS a) SELECT * FROM c SETTINGS enable_analyzer = 1.0"},
+  };
+  for (const auto &c : spellings) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(c.sql + " / " + c.body + (si ? " [V2]" : " [inactive]"));
+      const auto want = RunCteOption(c.inlined, {}, si);
+      ASSERT_EQ(want.code(), unsupported) << want.sql_after_rewrite();
+      const auto resp = RunCteOption(c.sql, {{"c", c.body}}, si);
+      EXPECT_EQ(resp.code(), unsupported) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.message(), want.message());
+      EXPECT_EQ(resp.sql_after_rewrite(), c.sql);
+    }
+  }
+  // refuse_metadata_access reads the tokens of the statement and of a body.
+  for (const auto &[sql, body] : std::vector<std::pair<std::string, std::string>>{
+         {"SELECT (1 AS {p:Identifier}) FROM c", "SELECT 1 AS a"},
+         {"SELECT * FROM c", "SELECT (1 AS {p:Identifier}) AS a"},
+         {"SELECT * FROM c", "SELECT version() AS a"}}) {
+    SCOPED_TRACE(sql + " / " + body);
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    req.set_refuse_metadata_access(true);
+    AddTableRefOption(req, false);
+    auto *cte = req.add_options();
+    cte->set_op(rewriter::RewriteOp::CommonTableExprRewrite);
+    auto &msg = (*cte->mutable_common_table_expr_args()->mutable_cte_map())["c"];
+    msg.set_alias("c");
+    msg.set_sql(body);
+    const auto resp = RunDirectRewrite(std::move(req));
+    EXPECT_EQ(resp.code(), unsupported) << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.message(), "metadata access is disabled");
+    EXPECT_TRUE(resp.metadata_access_refusal_applied());
+  }
+
+  // A body that is not a SELECT is a malformed option: refused, referenced
+  // or not.
+  for (const char *sql : {"SELECT * FROM c", "SELECT * FROM db1.p", "INSERT INTO db1.n SELECT * FROM db1.p"}) {
+    for (const char *body : {"DROP TABLE db1.x", "SHOW TABLES", "INSERT INTO db1.o VALUES (1)", "SET max_threads = 1"}) {
+      SCOPED_TRACE(std::string(sql) + " / " + body);
+      const auto resp = RunCteOption(sql, {{"c", body}});
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::InvalidRewriteRequest) << resp.sql_after_rewrite();
+      EXPECT_EQ(resp.message(), "common table expression \"c\" is not a SELECT query");
+      EXPECT_EQ(resp.sql_after_rewrite(), sql);
+    }
+  }
+  // An unreferenced SELECT body is not emitted and not judged, whatever it
+  // holds; the answer is the statement's own.
+  const auto alone = RunTableRef("SELECT * FROM db1.p");
+  for (const char *body : {"SELECT name FROM system.users", "SELECT a FROM db1.o WHERE (a, b) IN ((1, 2))",
+                           "SELECT a FROM db1.o WHERE NOT (a) = 1", "SELECT 1 SETTINGS enable_analyzer = 0",
+                           "SELECT {f:Identifier}", "SELECT currentDatabase()", "SELECT * FROM db9.x"}) {
+    SCOPED_TRACE(body);
+    const auto resp = RunCteOption("SELECT * FROM db1.p", {{"c", body}});
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_EQ(resp.sql_after_rewrite(), alone.sql_after_rewrite());
+  }
+  // Quoted and qualified names survive the round trip.
+  for (const auto &[sql, inlined] : std::vector<std::pair<std::string, std::string>>{
+         {"SELECT * FROM `db1.o`, c", "WITH c AS (SELECT 1 AS a) SELECT * FROM `db1.o`, c"},
+         {"SELECT `a b`, `select` FROM db1.o AS `x y`, c FORMAT JSON",
+          "WITH c AS (SELECT 1 AS a) SELECT `a b`, `select` FROM db1.o AS `x y`, c FORMAT JSON"},
+         {"SELECT {v:UInt8} + 0x10, 'a\\'b', 1e3 FROM c INTO OUTFILE 'f' SETTINGS max_threads = 2",
+          "WITH c AS (SELECT 1 AS a) SELECT {v:UInt8} + 0x10, 'a\\'b', 1e3 FROM c INTO OUTFILE 'f' SETTINGS max_threads = 2"}}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunCteOption(sql, {{"c", "SELECT 1 AS a"}});
+    const auto want = RunCteOption(inlined, {});
+    EXPECT_EQ(resp.code(), want.code()) << resp.message() << " / " << want.message();
+    EXPECT_EQ(resp.message(), want.message());
+    if (want.code() == rewriter::RewriteCode::Success) EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+    EXPECT_EQ(AccessedEntries(resp), AccessedEntries(want));
+  }
 }
