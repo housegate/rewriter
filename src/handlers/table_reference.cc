@@ -2368,14 +2368,27 @@ const char *insertHeaderSettings(std::string_view sql) {
   };
   auto token = next();
   if (token && wordIs(*token, "with")) {
+    // The statement's INSERT is the first `insert` outside every bracket
+    // that `into` directly follows: the word alone may be an alias, a CTE
+    // name or a parameter name of the WITH list (`WITH 1 AS insert INSERT
+    // INTO …`, `{insert:UInt64}`).
     int depth = 0;
-    while ((token = next()) && !(depth == 0 && wordIs(*token, "insert"))) {
-      if (isOpeningBracket(*token)) ++depth;
-      else if (isClosingBracket(*token)) --depth;
+    bool found = false;
+    while (!found && (token = next())) {
+      while (token && depth == 0 && wordIs(*token, "insert")) {
+        token = next();
+        if (token && wordIs(*token, "into")) found = true;
+        if (found) break;
+      }
+      if (found || !token) break;
+      if (isOpeningBracket(*token) || token->type == DB::TokenType::OpeningCurlyBrace) ++depth;
+      else if (isClosingBracket(*token) || token->type == DB::TokenType::ClosingCurlyBrace) --depth;
     }
-  }
-  if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into") || !(token = next()))
+    if (!found) return nullptr;
+  } else if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into")) {
     return nullptr;
+  }
+  if (!(token = next())) return nullptr;
   if (wordIs(*token, "table") && !(token = next())) return nullptr;
   if (wordIs(*token, "function")) {
     if (!(token = next()) || !nameToken(*token) || !(token = next())
