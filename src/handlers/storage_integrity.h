@@ -14,6 +14,10 @@ namespace DB {
 class ASTFunction;
 }
 
+namespace DB {
+class ASTDropQuery;
+}
+
 namespace rewriter_handlers {
 
 constexpr std::string_view kDefaultReservedRowIdColumn = "_hg_row_id";
@@ -42,6 +46,11 @@ bool validateStorageIntegrity(const rewriter::RewriteTableDynamicArgs &args, std
 // other request whose table map is non-empty. Mirrors rewriter-go's
 // nameresolve.StorageIntegritySurfaceActive.
 bool storageIntegritySurfaceActive(const rewriter::RewriteTableDynamicArgs &args);
+
+// The (database, table) of each target of a multi-table `DROP TABLE a, b`,
+// read from the list itself (ASTDropQuery::getRewrittenASTsOfSingleTable
+// clones the whole statement once per target).
+std::vector<std::pair<std::string, std::string>> dropTargets(const DB::ASTDropQuery &drop);
 
 // True when the request carries contract V2, whose only write-policy
 // difference from V1 is that a plain DROP TABLE of a logical SI table is

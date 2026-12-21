@@ -23,6 +23,7 @@
 #include <optional>
 #include <regex>
 #include <set>
+#include <chrono>
 #include <tuple>
 #include <sstream>
 #include <string>
@@ -14031,4 +14032,34 @@ TEST(RewriteHardening, ShadowedDynamicArgsAreValidatedForDatabaseLevelStatements
   const auto invalid_si = RunDirectRewrite(std::move(bad_si));
   EXPECT_EQ(invalid_si.code(), rewriter::RewriteCode::InvalidRewriteRequest) << invalid_si.sql_after_rewrite();
   EXPECT_EQ(invalid_si.storage_integrity_contract_version(), rewriter::STORAGE_INTEGRITY_CONTRACT_UNSPECIFIED);
+}
+
+// Single-target handlers copy mapped names into the statement once per
+// target, and a multi-table DROP is read target by target without cloning
+// the statement for each.
+TEST(RewriteHardening, WriteTargetsAreBudgetedAndReadLinearly) {
+  const std::string padding = " /*" + std::string(1024 * 1024, 'p') + "*/";
+  const auto renames = [&](int pairs) {
+    std::string sql = "RENAME TABLE o TO n";
+    for (int i = 1; i < pairs; ++i) sql += ", o TO n";
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql + padding);
+    auto *opt = req.add_options();
+    opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+    (*opt->mutable_table_name_args()->mutable_static_args()->mutable_table_map())["o"] = std::string(4000, 'x');
+    return req;
+  };
+  const auto large = RunDirectRewrite(renames(8700));
+  EXPECT_EQ(large.code(), rewriter::RewriteCode::RewriteError) << large.sql_after_rewrite().size();
+  EXPECT_EQ(large.message(), "rewritten query exceeds maximum supported size");
+  EXPECT_EQ(RunDirectRewrite(renames(50)).code(), rewriter::RewriteCode::Success);
+
+  std::string drop = "DROP TABLE db1.o";
+  for (int i = 1; i < 50000; ++i) drop += ", db1.o";
+  const auto t0 = std::chrono::steady_clock::now();
+  // Refused while the storage-integrity surface is inactive; under contract
+  // V2 each ordinary target is rewritten.
+  EXPECT_EQ(RunTableRef(drop, false).code(), rewriter::RewriteCode::UnsupportedStatement);
+  EXPECT_NE(RunTableRef(drop, true).code(), rewriter::RewriteCode::SyntaxError);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - t0).count(), 30);
 }

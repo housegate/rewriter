@@ -144,6 +144,10 @@ bool applyStaticLookup(
   case StaticLookupOutcome::Status::Matched: {
     const std::string effective_new_db =
       lookup.new_db.empty() ? origin_db : lookup.new_db;
+    // The mapped names are option strings copied once per target: charged to
+    // the request's expansion budget. A spent budget refuses the request
+    // (doRewrite).
+    if (!chargeRewriteExpansion(lookup.new_db.size() + lookup.new_table.size())) return true;
     if (!lookup.new_db.empty()) set_db(lookup.new_db);
     set_table(lookup.new_table);
     recordTableRewrite(response, origin_db, origin_table,
@@ -199,6 +203,7 @@ bool rewriteOneTarget(
             "remote() can only appear as a SELECT-side table function");
       return false;
     }
+    if (!chargeRewriteExpansion(outcome.physical_db.size() + outcome.new_table.size())) return true;
     set_db(outcome.physical_db);
     set_table(outcome.new_table);
     recordTableRewrite(response, origin_db, origin_table,
@@ -445,12 +450,10 @@ bool preflightStorageIntegrityWrite(
   if (auto *drop = ast->as<DB::ASTDropQuery>()) {
     const bool plain_si_drop = storageIntegrityPlainDrop(*drop, sel);
     if (drop->database_and_tables) {
-      for (const auto &single : drop->getRewrittenASTsOfSingleTable(ast)) {
-        const auto *one = single->as<DB::ASTDropQuery>();
-        if (one && rejectStorageIntegrityWriteTarget(
-              response, sel, one->getDatabase(), one->getTable(), plain_si_drop)) {
-          return true;
-        }
+      // Read target by target: getRewrittenASTsOfSingleTable clones the
+      // whole statement once per target.
+      for (const auto &[database, table] : dropTargets(*drop)) {
+        if (rejectStorageIntegrityWriteTarget(response, sel, database, table, plain_si_drop)) return true;
       }
       return false;
     }
