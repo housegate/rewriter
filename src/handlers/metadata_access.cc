@@ -13,7 +13,12 @@
 #include <Parsers/Access/ASTShowCreateAccessEntityQuery.h>
 #include <Parsers/Access/ASTShowGrantsQuery.h>
 #include <Parsers/Access/ASTShowPrivilegesQuery.h>
+#include <Parsers/TablePropertiesQueriesASTs.h>
+#include <Parsers/ASTExplainQuery.h>
 #include <Parsers/ASTExpressionList.h>
+#include <Parsers/ASTSelectIntersectExceptQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTInsertQuery.h>
@@ -25,6 +30,7 @@
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTUseQuery.h>
+#include <Parsers/ASTViewTargets.h>
 
 #include <algorithm>
 #include <cctype>
@@ -336,11 +342,33 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   // appearing in the tree (F-44aeb781be). Refused at any value, in a SETTINGS
   // clause or a SET statement.
   if (const auto *set = node.as<DB::ASTSetQuery>()) {
-    for (const auto &change : set->changes)
+    for (const auto &change : set->changes) {
       if (sqlBearingSetting(change.name)) return true;
+      // The old analyzer resolves an IN operand against the WITH aliases by
+      // name, so `WITH system.users AS u SELECT x IN u` reads the table. The
+      // switch is refused unless its value keeps the new analyzer on.
+      const std::string setting = lowerAscii(change.name);
+      if (setting == "enable_analyzer" || setting == "allow_experimental_analyzer") {
+        const bool on = (change.value.getType() == DB::Field::Types::UInt64 && change.value.safeGet<UInt64>() == 1)
+          || (change.value.getType() == DB::Field::Types::Bool && change.value.safeGet<bool>());
+        if (!on) return true;
+      }
+    }
+    // `name = DEFAULT` is kept apart from `changes`. It resets the setting to
+    // the server's or the profile's value, which this check cannot see.
+    for (const auto &name : set->default_settings) {
+      const std::string setting = lowerAscii(name);
+      if (sqlBearingSetting(name) || setting == "enable_analyzer" || setting == "allow_experimental_analyzer")
+        return true;
+    }
   }
   if (const auto *table = node.as<DB::ASTTableIdentifier>()) {
     if (isProtectedDatabase(table->getTableId().database_name)) return true;
+  } else if (const auto *id = dynamic_cast<const DB::ASTIdentifier *>(&node)) {
+    // A compound name led by a protected database in an expression position
+    // (`WITH system.users AS u …`, `x IN system.users`): it can only be a
+    // table of that database, or a column of a source named like it.
+    if (!id->isParam() && id->name_parts.size() >= 2 && isProtectedDatabase(id->name_parts[0])) return true;
   }
   if (const auto *fn = node.as<DB::ASTFunction>()) {
     if (isMetadataFunction(*fn)) return true;
@@ -405,6 +433,12 @@ bool nodeReadsMetadata(const DB::IAST &node) {
   }
   if (const auto *create = node.as<DB::ASTCreateQuery>()) {
     if (isProtectedDatabase(create->as_database)) return true;
+    // The tables a view writes to or keeps its data in (`CREATE MATERIALIZED
+    // VIEW v TO system.t AS …`) are StorageIDs outside the tree.
+    if (create->targets) {
+      for (const auto &target : create->targets->targets)
+        if (isProtectedDatabase(target.table_id.database_name)) return true;
+    }
     // A database engine with arguments (MySQL, PostgreSQL, SQLite, the
     // Materialized* engines, …) connects to another server, whose argument
     // layout differs from the table function of the same name
@@ -447,6 +481,41 @@ bool anyNodeReadsMetadata(const DB::IAST &node) {
 
 bool readsMetadata(const DB::ASTPtr &ast, const std::string &sql) {
   if (!ast) return false;
+  // Only the statement kinds whose names the walk below reads: a query, an
+  // INSERT, a statement with one table target (CREATE, DROP, ALTER, EXISTS,
+  // SHOW CREATE, CHECK TABLE, OPTIMIZE, …), DESCRIBE, RENAME, USE, SET, SHOW
+  // COLUMNS / INDEX and EXPLAIN. Every other kind (access control and row or
+  // masking policies, SYSTEM, KILL, BACKUP, transactions, …) names its
+  // objects in fields no walk reads, and the rewriter does not model it:
+  // refused outright.
+  const DB::IAST &root = *ast;
+  if (!(root.as<DB::ASTSelectWithUnionQuery>() || root.as<DB::ASTSelectQuery>()
+        || root.as<DB::ASTSelectIntersectExceptQuery>() || root.as<DB::ASTInsertQuery>()
+        || dynamic_cast<const DB::ASTQueryWithTableAndOutput *>(&root) || root.as<DB::ASTDescribeQuery>()
+        || root.as<DB::ASTRenameQuery>() || root.as<DB::ASTUseQuery>() || root.as<DB::ASTSetQuery>()
+        || root.as<DB::ASTShowColumnsQuery>() || root.as<DB::ASTShowIndexesQuery>()
+        || root.as<DB::ASTExplainQuery>()))
+    return true;
+  // `{name:Identifier}` anywhere in the text. The parser drops or hides some
+  // of them (an alias inside parentheses), so the tokens are read as well as
+  // the tree; the scan stops at text the lexer cannot read, which can only
+  // be an INSERT's inline data.
+  {
+    std::vector<DB::Token> tokens;
+    DB::Lexer lexer(sql.data(), sql.data() + sql.size());
+    for (DB::Token token = lexer.nextToken(); !token.isEnd() && !token.isError(); token = lexer.nextToken())
+      if (token.type != DB::TokenType::Whitespace && token.type != DB::TokenType::Comment) tokens.push_back(token);
+    for (size_t i = 0; i + 4 < tokens.size(); ++i)
+      if (tokens[i].type == DB::TokenType::OpeningCurlyBrace && tokens[i + 1].type == DB::TokenType::BareWord
+          && tokens[i + 2].type == DB::TokenType::Colon && wordIs(tokens[i + 3], "identifier")
+          && tokens[i + 4].type == DB::TokenType::ClosingCurlyBrace)
+        return true;
+  }
+  // An Identifier query parameter (`FROM {db:Identifier}.{t:Identifier}`,
+  // `SELECT {f:Identifier}`) is a database, table, column or function name
+  // the request does not show. Read first: the walk below cannot name a
+  // parametrised table.
+  if (hasIdentifierQueryParameter(ast)) return true;
   if (anyNodeReadsMetadata(*ast)) return true;
   // The `_database` virtual column names the physical database (F-44aeb781be).
   return firstDeploymentIdentityCall(sql).has_value() || firstBareDeploymentIdentityName(ast).has_value()

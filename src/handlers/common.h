@@ -15,12 +15,14 @@
 #include <Parsers/ASTBackupQuery.h>
 #include <Parsers/ASTCheckQuery.h>
 #include <Parsers/ASTColumnsTransformers.h>
+#include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTShowColumnsQuery.h>
 #include <Parsers/ASTShowIndexesQuery.h>
 #include <Parsers/ASTShowTablesQuery.h>
 #include <Parsers/ASTTTLElement.h>
 #include <Parsers/ASTWatchQuery.h>
 #include <Parsers/ASTWindowDefinition.h>
+#include <Parsers/FieldFromAST.h>
 #include <Parsers/Access/ASTCreateMaskingPolicyQuery.h>
 #include <Parsers/Access/ASTCreateRowPolicyQuery.h>
 #include <Parsers/IAST.h>
@@ -30,9 +32,11 @@
 #include <algorithm>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "error_message_rewrite.h"
 #include "rewriter.grpc.pb.h"
 
 namespace DB::ErrorCodes {
@@ -56,6 +60,45 @@ inline std::string formatAst(const DB::ASTPtr &ast) {
     /*print_pretty_type_names=*/false, kQuotingRule, kQuotingStyle,
     /*ignore_redundant_parentheses=*/true);
 }
+
+// What one Rewrite request's table rewrites may add to the statement: a
+// derived table (a storage-integrity or tenant-filtered system read), a
+// remote() call or a physical name put in place of every reference. The
+// input is bounded (REWRITER_MAX_SQL_BYTES) but a flat `FROM t, t, t, …`
+// names a table every few bytes, and each reference used to expand without
+// limit into AST nodes and output text. doRewrite installs one budget per
+// request (RewriteExpansionBudgetScope); a rewrite site charges the text it is
+// about to add plus kRewriteExpansionNodeBytes for every AST node it
+// allocates and, once the budget is spent, leaves the node as it is, and
+// doRewrite refuses the would-be Success. The cap is RewriteErrorMessage's
+// output cap; at the node weight below it admits about 250,000 added nodes.
+inline constexpr uint64_t kMaxRewriteExpansionBytes = rewriter_error::kMaxRewrittenErrorBytes;
+inline constexpr uint64_t kRewriteExpansionNodeBytes = 128;
+// remote('addr', 'db', 'table', 'user', 'password'): the call, its argument
+// list and five literals.
+inline constexpr uint64_t kRemoteCallNodes = 7;
+inline constexpr std::string_view kRewrittenQueryTooLargeMessage = "rewritten query exceeds maximum supported size";
+
+inline thread_local rewriter_error::WorkBudget *rewrite_expansion_budget = nullptr;
+
+// False once the request's expansion budget is spent: the caller must not
+// expand. True when no budget is installed.
+inline bool chargeRewriteExpansion(uint64_t bytes) {
+  return !rewrite_expansion_budget || rewrite_expansion_budget->charge(bytes);
+}
+
+class RewriteExpansionBudgetScope {
+public:
+  explicit RewriteExpansionBudgetScope(rewriter_error::WorkBudget *budget) : previous_(rewrite_expansion_budget) {
+    rewrite_expansion_budget = budget;
+  }
+  ~RewriteExpansionBudgetScope() { rewrite_expansion_budget = previous_; }
+  RewriteExpansionBudgetScope(const RewriteExpansionBudgetScope &) = delete;
+  RewriteExpansionBudgetScope &operator=(const RewriteExpansionBudgetScope &) = delete;
+
+private:
+  rewriter_error::WorkBudget *previous_;
+};
 
 // ClickHouse's parser keeps some subtrees only in a field, outside
 // `children`. Every policy walker (T2, T3, T5, T6, R2, the SI checks, the
@@ -126,7 +169,8 @@ inline void forEachShowTrailingClause(const DB::IAST &node, F &&f) {
 // statement no handler models: the SHOW trailing clauses above, a row
 // policy's USING / WITH CHECK filters, a masking policy's UPDATE assignments
 // and WHERE, CHECK TABLE's PARTITION, WATCH's LIMIT and BACKUP / RESTORE's
-// partitions, SETTINGS and cluster host ids. None is adopted as a child (the
+// partitions, SETTINGS and cluster host ids, and a setting value that holds
+// an expression. None is adopted as a child (the
 // table-reference policy answers these statements as wholes), but each can
 // hold an arbitrarily deep expression that clone() and the formatter recurse
 // into, so the depth check, the metadata-access walk and the identity walks
@@ -152,6 +196,17 @@ inline void forEachUnadoptedExpression(const DB::IAST &node, F &&f) {
         for (const auto &partition : *element.partitions) visit(partition);
     visit(backup->settings);
     visit(backup->cluster_host_ids);
+  } else if (const auto *set = node.as<DB::ASTSetQuery>()) {
+    // A setting value that is an expression (`name = disk(…)`, in a query's
+    // SETTINGS, a SET, a table's SETTINGS or MODIFY SETTING) is an AST held
+    // inside the value's Field, which the formatter recurses into.
+    for (const auto &change : set->changes) {
+      DB::CustomType custom;
+      if (!change.value.tryGet<DB::CustomType>(custom)
+          || std::string_view(custom.getTypeName()) != DB::FieldFromASTImpl::name)
+        continue;
+      visit(dynamic_cast<const DB::FieldFromASTImpl &>(custom.getImpl()).ast);
+    }
   }
 }
 

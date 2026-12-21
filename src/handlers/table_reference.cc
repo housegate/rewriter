@@ -193,9 +193,24 @@ std::vector<const DB::IAST *> showBodies(const DB::IAST &show) {
 bool anyIdentifierSubstitution(const DB::IAST &node) {
   if (isIdentifierParameter(&node)) return true;
   if (const auto *param = node.as<DB::ASTQueryParameter>(); param && param->type == "Identifier") return true;
+  // `expr AS {name:Identifier}`: held in a field, and never printed.
+  if (const auto *with_alias = dynamic_cast<const DB::ASTWithAlias *>(&node);
+      with_alias && with_alias->parametrised_alias)
+    return true;
+  // `MV … TO {db:Identifier}.{t:Identifier}` keeps the target as a
+  // parameterised AST outside `children`.
+  if (const auto *create = node.as<DB::ASTCreateQuery>(); create && create->targets) {
+    for (const auto kind : create->targets->getKinds())
+      if (create->targets->hasTableASTWithQueryParams(kind)) return true;
+  }
   bool found = false;
   forEachChild(node, [&](const DB::ASTPtr &child) {
     if (!found && child) found = anyIdentifierSubstitution(*child);
+  });
+  // The expressions kept outside `children` (CHECK TABLE's PARTITION, a row
+  // policy's filters, …).
+  forEachUnadoptedExpression(node, [&](const DB::ASTPtr &expression) {
+    if (!found) found = anyIdentifierSubstitution(*expression);
   });
   return found;
 }
@@ -1240,8 +1255,16 @@ bool rejectSettingChanges(const DB::ASTPtr &settings_ast, rewriter::RewriteSQLRe
                           bool sql_bearing) {
   const auto *settings = settings_ast ? settings_ast->as<DB::ASTSetQuery>() : nullptr;
   if (!settings) return false;
-  for (const auto &change : settings->changes)
+  for (const auto &change : settings->changes) {
     if (rejectTableSettingName(change.name, response, sql_bearing)) return true;
+    // A value that holds an expression (`name = disk(<expressions>)`, a
+    // parameter): no handler rewrites what it reads.
+    if (change.value.getType() == DB::Field::Types::CustomType) {
+      response->set_code(rewriter::RewriteCode::UnsupportedStatement);
+      response->set_message(std::string(kUnsupportedStatementMessage));
+      return true;
+    }
+  }
   // `name = DEFAULT` is kept apart from `changes`.
   for (const auto &name : settings->default_settings)
     if (rejectTableSettingName(name, response, sql_bearing)) return true;
@@ -1359,7 +1382,12 @@ std::optional<DB::ASTs> parseValuesRows(const char *begin, const char *end) {
         if (depth == 0) return std::nullopt;
         if (--depth == 0) {
           DB::ParserExpressionList parser(/*allow_alias_without_as_keyword=*/false);
-          rows.push_back(parseBounded(parser, row_begin, tok.begin));
+          DB::ASTPtr row = parseBounded(parser, row_begin, tok.begin);
+          // A row is walked through `children` like the statement, so the
+          // members the parser keeps in a field (a WINDOW definition, an
+          // APPLY lambda) are adopted here too.
+          if (row) registerFieldOnlyChildren(*row);
+          rows.push_back(std::move(row));
         }
       } else if (depth == 0 && tok.type != DB::TokenType::Whitespace
                  && tok.type != DB::TokenType::Comment && tok.type != DB::TokenType::Comma
@@ -1586,6 +1614,12 @@ std::optional<std::string> firstBareDeploymentIdentityName(const DB::ASTPtr &ast
     targets.insert(insert->database.get());
   }
   std::vector<const DB::IAST *> stack{ast.get()};
+  // An INSERT's parsed VALUES rows are expressions the Values reader
+  // evaluates: an `APPLY(f)` transformer inside a row's subquery names f as
+  // a string, which the token scan of the Values text below does not read.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) stack.push_back(row.get());
   while (!stack.empty()) {
     const DB::IAST *node = stack.back();
     stack.pop_back();
@@ -1674,6 +1708,10 @@ std::string deploymentIdentityCallMessage(const std::string &name) {
 std::optional<std::string> firstDeploymentIdentityColumn(const DB::ASTPtr &ast) {
   if (!ast) return std::nullopt;
   std::vector<const DB::IAST *> stack{ast.get()};
+  // An INSERT's parsed VALUES rows hold column references too.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) stack.push_back(row.get());
   while (!stack.empty()) {
     const DB::IAST *node = stack.back();
     stack.pop_back();
@@ -1794,7 +1832,10 @@ bool rejectStringLookups(const DB::ASTPtr &ast, const DB::ASTs &rows,
     response->set_message(stringLookupUnresolvedMessage(fn->name, lookupTarget(*fn)));
     return true;
   }
-  if (const auto *apply = findApplyLookup(*ast)) {
+  const DB::ASTColumnsApplyTransformer *apply = findApplyLookup(*ast);
+  for (const auto &row : rows)
+    if (!apply && row) apply = findApplyLookup(*row);
+  if (apply) {
     std::string target;
     if (apply->parameters && !apply->parameters->children.empty())
       target = stringLiteral(apply->parameters->children.front()).value_or("");
@@ -2041,6 +2082,9 @@ SettingsText scanSettingsText(const std::string &sql) {
           || (strict && (radix || (signed_value && non_finite))))
         found.exotic.insert(lowerName(name));
       ++j;
+      // A value that goes on past its first token with a dot (`param_x =
+      // a.b`) ends the scan before the names listed after it: fail closed.
+      if (j < tokens.size() && tokens[j].type == DB::TokenType::Dot) found.escaped_name = true;
       if (j >= tokens.size() || tokens[j].type != DB::TokenType::Comma) return;
       ++j;
     }
@@ -2085,10 +2129,29 @@ bool mentionsSettings(const std::string &sql) {
 
 } // namespace
 
+namespace {
+
+bool keepsAnalyzerOn(const DB::Field &value) {
+  if (value.getType() == DB::Field::Types::UInt64) return value.safeGet<UInt64>() == 1;
+  if (value.getType() == DB::Field::Types::Bool) return value.safeGet<bool>();
+  if (value.getType() == DB::Field::Types::String) {
+    const std::string text = lowerName(value.safeGet<String>());
+    return text == "1" || text == "true";
+  }
+  return false;
+}
+
+} // namespace
+
 bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *response,
                          const std::string *sql) {
   std::vector<const DB::ASTSetQuery *> clauses;
   collectQuerySettings(*ast, clauses);
+  // A SETTINGS clause in a subquery of an INSERT VALUES row is a query-level
+  // clause too; the rows are parsed apart from the statement.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) collectQuerySettings(*row, clauses);
   // The tokens are read even when the AST holds no settings clause: a
   // SETTINGS list in the data tail of `INSERT … VALUES (…) SETTINGS …` is
   // raw text to ClickHouse's parser but a clause to rewriter-go's.
@@ -2110,10 +2173,13 @@ bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *re
   if (text.escaped_name || text.set_shorthand) return refuse(std::string(kUnsupportedStatementMessage));
   if (clauses.empty()) return false;
   for (const auto *clause : clauses) {
+    // The analyzer switch is judged on the parsed clause too, so a value the
+    // token scan stops at cannot hide it: only 1 / true keeps the analyzer on.
     for (const auto &change : clause->changes)
-      if (sqlBearingSetting(change.name)) return refuse(tableSettingRefusedMessage(change.name));
+      if (sqlBearingSetting(change.name) || (isAnalyzerSetting(change.name) && !keepsAnalyzerOn(change.value)))
+        return refuse(tableSettingRefusedMessage(change.name));
     for (const auto &name : clause->default_settings)
-      if (sqlBearingSetting(name)) return refuse(tableSettingRefusedMessage(name));
+      if (sqlBearingSetting(name) || isAnalyzerSetting(name)) return refuse(tableSettingRefusedMessage(name));
   }
   for (const auto *clause : clauses) {
     // A compound (dotted) name — a custom setting to ClickHouse — is refused
@@ -2425,6 +2491,31 @@ std::optional<std::string_view> insertOpaqueQueryText(const DB::ASTInsertQuery &
   return opaqueInsertText(insert, sql);
 }
 
+bool insertHeaderReadWithoutSettings(std::string_view sql) {
+  DB::Lexer lexer(sql.data(), sql.data() + sql.size());
+  const auto next = [&]() -> std::optional<DB::Token> {
+    for (DB::Token token = lexer.nextToken(); !token.isEnd() && !token.isError(); token = lexer.nextToken())
+      if (token.type != DB::TokenType::Whitespace && token.type != DB::TokenType::Comment) return token;
+    return std::nullopt;
+  };
+  auto token = next();
+  if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into") || !(token = next()))
+    return false;
+  if (wordIs(*token, "table") && !(token = next())) return false;
+  if (!nameToken(*token) || !(token = next())) return false;
+  if (token->type == DB::TokenType::Dot && (!(token = next()) || !nameToken(*token) || !(token = next()))) return false;
+  if (token->type != DB::TokenType::OpeningRoundBracket) return false;
+  for (int depth = 1; depth > 0;) {
+    if (!(token = next())) return false;
+    if (isOpeningBracket(*token)) ++depth;
+    else if (isClosingBracket(*token)) --depth;
+  }
+  // The query must start right after the column list: anything else there
+  // (FROM INFILE, a SETTINGS clause, …) is a header this does not read.
+  return (token = next())
+    && (wordIs(*token, "select") || wordIs(*token, "with") || token->type == DB::TokenType::OpeningRoundBracket);
+}
+
 bool rejectUngovernedReads(const DB::ASTPtr &ast, const std::string &sql, rewriter::RewriteSQLResponse *response,
                            const TableRewriteSelection *storage_integrity) {
   bool ungoverned = false;
@@ -2684,15 +2775,18 @@ bool preflightTableReferences(const DB::ASTPtr &ast,
   // A lambda whose body holds a read it cannot carry (a query, an operator-form
   // IN, or a callable IN over a table identifier) is refused before any other
   // check, as rewriter-go's walkers refuse it (Task I3).
-  if (lambdaHoldsRefusableRead(*ast)) {
+  // An INSERT's VALUES rows and the text rewriter-go keeps opaque after a
+  // column list and a SETTINGS clause carry lambda / T2 / T3 / T6 findings
+  // too.
+  const auto values = insertValues(*ast);
+  if (lambdaHoldsRefusableRead(*ast)
+      || std::any_of(values.rows.begin(), values.rows.end(),
+                     [](const DB::ASTPtr &row) { return row && lambdaHoldsRefusableRead(*row); })) {
     response->set_code(rewriter::RewriteCode::UnsupportedStatement);
     response->set_message(std::string(active ? kStorageIntegrityUnmodelledMessage : kUnsupportedStatementMessage));
     return true;
   }
 
-  // An INSERT's VALUES rows and the text rewriter-go keeps opaque after a
-  // column list and a SETTINGS clause carry T2 / T3 / T6 findings too.
-  const auto values = insertValues(*ast);
   const auto *insert = ast->as<DB::ASTInsertQuery>();
   const auto opaque_text = insert ? opaqueInsertText(*insert, request->sql()) : std::nullopt;
   auto opaqueTextHoldsParameter = [&] {

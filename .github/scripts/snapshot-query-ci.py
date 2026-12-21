@@ -99,7 +99,7 @@ def generate(config, work, rg, rc):
 
 
 def counts(work):
-    expected_cpp_tests = 2548
+    expected_cpp_tests = 2576
     w = Path(work)
     suite = ET.parse(w/"cpp-run/gtest.xml").getroot()
     assert int(suite.attrib["tests"]) == expected_cpp_tests

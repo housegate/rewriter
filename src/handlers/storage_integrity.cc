@@ -45,6 +45,10 @@
 #include "handlers/name_rewrite.h"
 #include "handlers/table_reference.h"
 
+namespace DB::ErrorCodes {
+extern const int BAD_ARGUMENTS;
+}
+
 namespace rewriter_handlers {
 
 namespace {
@@ -848,6 +852,20 @@ bool referencesIdentifierInScope(const DB::ASTPtr &ast,
 }
 
 } // namespace
+
+std::vector<std::pair<std::string, std::string>> dropTargets(const DB::ASTDropQuery &drop) {
+  std::vector<std::pair<std::string, std::string>> out;
+  if (!drop.database_and_tables) return out;
+  for (const auto &child : drop.database_and_tables->children) {
+    const auto *id = child ? child->as<DB::ASTTableIdentifier>() : nullptr;
+    // A list entry that is not a table name has no reading: the caller's
+    // DB::Exception handling answers, as it did for ClickHouse's own split.
+    if (!id || id->name_parts.empty())
+      throw DB::Exception(DB::ErrorCodes::BAD_ARGUMENTS, "DROP target is not a table identifier");
+    out.emplace_back(id->name_parts.size() > 1 ? id->name_parts[0] : std::string(), id->name_parts.back());
+  }
+  return out;
+}
 
 bool storageIntegritySurfaceActive(const rewriter::RewriteTableDynamicArgs &args) {
   if (!args.has_storage_integrity()) return false;
@@ -1724,10 +1742,7 @@ void annotateStorageIntegrityRejectUnguarded(rewriter::RewriteSQLResponse *respo
     }
   }
   if (drop && drop->database_and_tables) {
-    for (const auto &single : drop->getRewrittenASTsOfSingleTable(ast)) {
-      if (const auto *one = single->as<DB::ASTDropQuery>())
-        targets.emplace_back(one->getDatabase(), one->getTable());
-    }
+    for (auto &target : dropTargets(*drop)) targets.push_back(std::move(target));
   }
   if (const auto *backup = ast->as<DB::ASTBackupQuery>()) {
     for (const auto &e : backup->elements) {

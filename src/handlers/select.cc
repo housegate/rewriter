@@ -75,11 +75,17 @@ void populateAccessedTables(
   const TableRewriteSelection &selection,
   rewriter::RewriteSQLResponse *response) {
   for (const auto &[_, pair] : originals) {
+    const auto resolution = resolveAccessedTable(
+      pair.original_db, pair.original_table, selection);
+    // As recordAccessedTable: charged per record, none once the budget is
+    // spent.
+    if (!chargeRewriteExpansion(pair.original_db.size() + pair.original_table.size()
+                                + resolution.logical_database.size() + resolution.physical_database.size()
+                                + kRewriteExpansionNodeBytes))
+      return;
     auto *entry = response->add_original_accessed_tables();
     entry->set_original_database(pair.original_db);
     entry->set_original_table(pair.original_table);
-    const auto resolution = resolveAccessedTable(
-      pair.original_db, pair.original_table, selection);
     entry->set_logical_database(resolution.logical_database);
     entry->set_physical_database(resolution.physical_database);
     entry->set_is_remote(resolution.is_remote);
@@ -370,9 +376,8 @@ void collectHasColumnInTableCalls(const DB::ASTPtr &node, std::vector<DB::ASTFun
   for (const auto &child : node->children) collectHasColumnInTableCalls(child, out);
 }
 
-// One hasColumnInTable call's (database, table) literals (its last two
-// arguments before the column name; a leading host[, user[, password]]
-// shifts them) and their resolution. `resolved` only for a pair of non-empty,
+// One hasColumnInTable call's (database, table) literals (the first two of
+// its three arguments) and their resolution. `resolved` only for a pair of non-empty,
 // dot-free string literals naming an ordinary mapped table, as rewriter-go's
 // decideStringLookup reads the two names ClickHouse reads.
 struct HasColumnInTableTarget {
@@ -387,7 +392,10 @@ HasColumnInTableTarget resolveHasColumnInTable(const DB::ASTFunction &fn,
                                                const rewriter::RewriteTableDynamicArgs &args) {
   HasColumnInTableTarget target;
   const auto &children = fn.arguments->children;
-  if (children.size() < 3) return target;
+  // Only the local (database, table, column) form. The longer overloads lead
+  // with a hostname[, user[, password]] and make ClickHouse connect to that
+  // server: they are never rewritten, so the call is refused as unresolved.
+  if (children.size() != 3) return target;
   const auto *db_literal = children[children.size() - 3]->as<DB::ASTLiteral>();
   const auto *table_literal = children[children.size() - 2]->as<DB::ASTLiteral>();
   if (!db_literal || !table_literal || db_literal->value.getType() != DB::Field::Types::String
@@ -434,6 +442,9 @@ bool rewriteHasColumnInTable(const DB::ASTPtr &body,
   for (size_t i = 0; i < calls.size(); ++i) {
     auto &children = calls[i]->arguments->children;
     const auto &target = targets[i];
+    // The physical names are option strings: charged like every rewrite. A
+    // spent budget refuses the request (doRewrite).
+    if (!chargeRewriteExpansion(target.outcome.physical_db.size() + target.outcome.new_table.size())) return true;
     children[children.size() - 3] = DB::makeRewriterAST<DB::ASTLiteral>(target.outcome.physical_db);
     children[children.size() - 2] = DB::makeRewriterAST<DB::ASTLiteral>(target.outcome.new_table);
     (*response->mutable_table_rewrites())[target.database + "." + target.table] =
@@ -475,9 +486,27 @@ void doTableNameRewrite(
 // re-walk would wrap the derived table's own `FROM system.<t>` a second
 // time. The set holds the nodes themselves, so no injected address can be
 // reused while it lives, and it lives only for one applyRewriteOptions call.
+//
+// It also holds the derived tables the call parsed, one per table: a
+// reference gets a clone, so a statement naming one table many times does
+// not generate and parse the same SQL once per reference.
+struct DerivedTableTemplate {
+  DB::ASTPtr subquery;
+  uint64_t cost = 0;  // charged to the expansion budget per reference
+};
+
+size_t countAstNodes(const DB::IAST &node) {
+  size_t count = 1;
+  for (const auto &child : node.children)
+    if (child) count += countAstNodes(*child);
+  return count;
+}
+
 struct InjectedSystemTenantTables {
   std::vector<DB::ASTPtr> nodes;
   std::unordered_set<const DB::IAST *> addresses;
+  std::unordered_map<std::string, DerivedTableTemplate> system_templates;
+  std::unordered_map<const rewriter::StorageIntegrityArgs::Table *, DerivedTableTemplate> storage_integrity_templates;
 };
 thread_local InjectedSystemTenantTables *injected_system_tenant_tables = nullptr;
 
@@ -502,14 +531,53 @@ bool isInjectedSystemTenantTable(const DB::IAST *node) {
 // Step 2 (housegate/housegate#218): the derived table that serves a read of
 // a class (c) system table, recorded as injected. Nothing goes into
 // table_rewrites: the table read is unchanged.
+// A copy of the derived table `build` parses for `key`, charged to the
+// request's expansion budget; null once that budget is spent (the caller
+// leaves its node untouched and doRewrite refuses the request).
+template <typename Key, typename Build>
+DB::ASTPtr derivedTableCopy(std::unordered_map<Key, DerivedTableTemplate> *templates, const Key &key, Build &&build) {
+  DerivedTableTemplate uncached;
+  DerivedTableTemplate &entry = templates ? (*templates)[key] : uncached;
+  if (!entry.subquery) {
+    entry.subquery = build();
+    entry.cost = formatAst(entry.subquery).size() + kRewriteExpansionNodeBytes * countAstNodes(*entry.subquery);
+  }
+  if (!chargeRewriteExpansion(entry.cost)) return nullptr;
+  return entry.subquery->clone();
+}
+
+// The derived safe / unsafe read of a storage-integrity table.
+DB::ASTPtr storageIntegrityDerivedTableCopy(const rewriter::StorageIntegrityArgs::Table &table,
+                                            const rewriter::StorageIntegrityArgs &args) {
+  return derivedTableCopy(
+    injected_system_tenant_tables ? &injected_system_tenant_tables->storage_integrity_templates : nullptr, &table,
+    [&] { return buildStorageIntegrityDerivedTable(table, args); });
+}
+
 DB::ASTPtr injectSystemTenantDerivedTable(const std::string &table,
                                           const rewriter::RewriteTableDynamicArgs &args) {
-  DB::ASTPtr subquery = buildSystemTenantDerivedTable(table, args);
+  DB::ASTPtr subquery = derivedTableCopy(
+    injected_system_tenant_tables ? &injected_system_tenant_tables->system_templates : nullptr, table,
+    [&] { return buildSystemTenantDerivedTable(table, args); });
+  if (!subquery) return nullptr;
   if (injected_system_tenant_tables) {
     injected_system_tenant_tables->nodes.push_back(subquery);
     injected_system_tenant_tables->addresses.insert(subquery.get());
   }
   return subquery;
+}
+
+// What a resolved name charges to the expansion budget where it replaces a
+// reference written as `written` (the alias it keeps): the physical name,
+// and the remote() call of a remote upstream.
+uint64_t dynamicRewriteBytes(const DynamicRewriteOutcome &outcome, const std::string &written) {
+  return outcome.physical_db.size() + outcome.new_table.size() + outcome.remote_addr.size()
+    + outcome.remote_user.size() + outcome.remote_password.size() + written.size()
+    + (outcome.status == DynamicRewriteStatus::OkRemote ? kRemoteCallNodes * kRewriteExpansionNodeBytes : 0);
+}
+
+bool dynamicRewriteResolved(const DynamicRewriteOutcome &outcome) {
+  return outcome.status == DynamicRewriteStatus::OK || outcome.status == DynamicRewriteStatus::OkRemote;
 }
 
 // `first_unresolved`, when set, receives the refusal message of the first
@@ -558,15 +626,23 @@ void dynamicRewriteWalk(
         // A class (c) system table is read through its tenant-filtered
         // derived table (step 2, housegate/housegate#218).
         if (const auto system_table = systemTenantTable(origin_db, origin_table)) {
-          if (!check_only) operand = injectSystemTenantDerivedTable(*system_table, args);
+          if (!check_only) {
+            if (auto derived = injectSystemTenantDerivedTable(*system_table, args)) operand = derived;
+          }
         } else if (auto hit = lookupStorageIntegrity(origin_db, origin_table, args)) {
-          if (!check_only) operand = buildStorageIntegrityDerivedTable(*hit->table, args.storage_integrity());
+          if (!check_only) {
+            if (auto derived = storageIntegrityDerivedTableCopy(*hit->table, args.storage_integrity()))
+              operand = derived;
+          }
           if (out_table_rewrites)
             (*out_table_rewrites)[origin_full_name] = hit->table->safe_table();
         } else {
           const auto outcome = applyDynamicRewrite(origin_db, origin_table, args, "IN");
           if (check_only) {
             if (outcome.status == DynamicRewriteStatus::InvalidRequest) noteUnresolved(origin_db, origin_table);
+          } else if (dynamicRewriteResolved(outcome)
+                     && !chargeRewriteExpansion(dynamicRewriteBytes(outcome, origin_full_name))) {
+            // The expansion budget is spent: the request is refused.
           } else if (outcome.status == DynamicRewriteStatus::OK) {
             operand = DB::makeRewriterAST<DB::ASTIdentifier>(
               std::vector<std::string>{outcome.physical_db, outcome.new_table});
@@ -619,6 +695,7 @@ void dynamicRewriteWalk(
         if (const auto system_table = systemTenantTable(origin_db, origin_table)) {
           if (check_only) return;
           auto subquery = injectSystemTenantDerivedTable(*system_table, args);
+          if (!subquery) return;
           table_expression->children.clear();
           table_expression->database_and_table_name = nullptr;
           table_expression->table_function = nullptr;
@@ -633,8 +710,9 @@ void dynamicRewriteWalk(
           // Spec G: the SI physical mapping wins over database_map and remote
           // routing. Replace only the table node and never descend into the
           // synthesized hg_safe/hg_unsafe surface.
-          auto subquery = buildStorageIntegrityDerivedTable(
+          auto subquery = storageIntegrityDerivedTableCopy(
             *hit->table, args.storage_integrity());
+          if (!subquery) return;
           table_expression->children.clear();
           table_expression->database_and_table_name = nullptr;
           table_expression->table_function = nullptr;
@@ -653,6 +731,8 @@ void dynamicRewriteWalk(
           if (outcome.status == DynamicRewriteStatus::InvalidRequest) noteUnresolved(origin_db, origin_table);
           return;
         }
+        if (dynamicRewriteResolved(outcome)
+            && !chargeRewriteExpansion(dynamicRewriteBytes(outcome, origin_full_name))) return;
         if (outcome.status == DynamicRewriteStatus::OK) {
           identifier->resetTable(outcome.physical_db, outcome.new_table);
           if (!origin_alias.empty()) {
@@ -886,6 +966,12 @@ void applyPendingToSelect(DB::ASTSelectQuery *select, const PendingSelectTransfo
 void applyPendingSelectTransforms(DB::ASTPtr ast, PendingSelectTransforms &pending) {
   if (pending.empty() || !ast) return;
   if (auto *select = ast->as<DB::ASTSelectQuery>()) {
+    // Every top-level SELECT of a UNION gets its own copy of the option's
+    // setting values: charged to the request's expansion budget. A spent
+    // budget refuses the request (doRewrite).
+    uint64_t bytes = 0;
+    for (const auto &setting : pending.settings) bytes += setting.name.size() + setting.string_value.size();
+    if (!chargeRewriteExpansion(bytes)) return;
     applyPendingToSelect(select, pending);
     return;
   }
@@ -1104,6 +1190,10 @@ DB::ASTPtr applyRewriteOptions(
   // any tables introduced by CTE inlining. Mutually exclusive with the
   // three-map state above — set the one that matches the latest option.
   std::optional<rewriter::RewriteTableDynamicArgs> last_dynamic_args;
+  // Only the option findActiveTableRewrite selects is executed: it is the one
+  // every check before this call validated. An earlier, shadowed option used
+  // to be applied as well, rewriting names under a policy nothing had checked.
+  const auto active_table_rewrite = findActiveTableRewrite(options);
   size_t cte_option_index = 0;
   PendingSelectTransforms pending_select;
   auto flushPendingSelect = [&]() {
@@ -1137,6 +1227,9 @@ DB::ASTPtr applyRewriteOptions(
       //   2. Else fall back to `dynamic_args` (lenient walk).
       //   3. Else skip silently.
       const auto &args = option.table_name_args();
+      if (args.has_static_args() ? &args.static_args() != active_table_rewrite.static_args
+                                 : !args.has_dynamic_args() || &args.dynamic_args() != active_table_rewrite.dynamic_args)
+        break;
       if (args.has_static_args()) {
         const auto &select_args = args.static_args();
         // table_name
@@ -1300,14 +1393,15 @@ void handleSelectQuery(DB::ASTPtr ast,
     std::vector<std::string> failed_aliases;
     auto cte_ast_map = DB::parseCTEMapToAST(cte_map, &failed_aliases);
     for (const auto &a : failed_aliases) response->add_failed_cte_aliases(a);
-    for (const auto &kv : cte_ast_map) {
-      // CTE alias was parsed as a bare-table reference in the outer AST;
-      // drop it so the CTE body's actual tables stand in for it.
-      eraseAccessedByWrittenName(originals, kv.first);
-      collectAccessedTablePairsFromAST(kv.second, originals);
-    }
+    for (const auto &kv : cte_ast_map) collectAccessedTablePairsFromAST(kv.second, originals);
     preparsed_cte_ast_maps.push_back(std::move(cte_ast_map));
   }
+  // A CTE alias was parsed as a bare-table reference, in the outer AST or in
+  // another body (or its own); drop it so the CTE body's actual tables stand
+  // in for it. Erased after every body is collected: erasing as each body
+  // was visited let a later body put an alias back, in hash order.
+  for (const auto &cte_ast_map : preparsed_cte_ast_maps)
+    for (const auto &kv : cte_ast_map) eraseAccessedByWrittenName(originals, kv.first);
 
   // Resolve each originally-accessed table against the active TableNameRewrite
   // selection so callers get logical/physical/is_remote without having to
@@ -1315,6 +1409,15 @@ void handleSelectQuery(DB::ASTPtr ast,
   // before applyRewriteOptions mutates the AST — the selection itself is
   // option-config, not AST state, so there's no ordering hazard.
   const auto selection = findActiveTableRewrite(request->options());
+  // In dynamic mode doRewrite writes the option bodies into the statement and
+  // answers for that statement, so no CommonTableExprRewrite option reaches
+  // this point with the table-reference policy on. One that does was not
+  // checked: fail closed.
+  if (selection.mode == TableRewriteMode::Dynamic && !preparsed_cte_ast_maps.empty()) {
+    response->set_code(rewriter::RewriteCode::UnsupportedStatement);
+    response->set_message(std::string(kUnsupportedStatementMessage));
+    return;
+  }
 
   // Classification is established before any reject or AST mutation. This is
   // the downstream fail-closed proof for unauthorized logical SI targets and
@@ -1517,14 +1620,21 @@ void rewriteEmbeddedBody(
     std::vector<std::string> failed_aliases;
     auto cte_ast_map = DB::parseCTEMapToAST(cte_map, &failed_aliases);
     for (const auto &a : failed_aliases) response->add_failed_cte_aliases(a);
-    for (const auto &kv : cte_ast_map) {
-      eraseAccessedByWrittenName(originals, kv.first);
-      collectAccessedTablePairsFromAST(kv.second, originals);
-    }
+    for (const auto &kv : cte_ast_map) collectAccessedTablePairsFromAST(kv.second, originals);
     preparsed_cte_ast_maps.push_back(std::move(cte_ast_map));
   }
+  // After every body is collected (see handleSelectQuery).
+  for (const auto &cte_ast_map : preparsed_cte_ast_maps)
+    for (const auto &kv : cte_ast_map) eraseAccessedByWrittenName(originals, kv.first);
 
   const auto selection = findActiveTableRewrite(options);
+  // As in handleSelectQuery: doRewrite inlined the option bodies already.
+  if (selection.mode == TableRewriteMode::Dynamic && !preparsed_cte_ast_maps.empty()) {
+    response->clear_table_rewrites();
+    response->set_code(rewriter::RewriteCode::UnsupportedStatement);
+    response->set_message(std::string(kUnsupportedStatementMessage));
+    return;
+  }
 
   populateAccessedTables(originals, selection, response);
   if (!validateStorageIntegritySelectTargets(

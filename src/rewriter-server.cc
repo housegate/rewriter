@@ -3,6 +3,12 @@
 #include <IO/WriteBufferFromString.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTDropQuery.h>
+#include <Parsers/ASTInsertQuery.h>
+#include <Parsers/ASTSelectIntersectExceptQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
+#include <Parsers/ASTUseQuery.h>
+#include <Parsers/Access/ASTGrantQuery.h>
 #include <Parsers/IdentifierQuotingStyle.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
@@ -13,13 +19,19 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
+#include <algorithm>
+#include <cctype>
+#include <unordered_set>
+#include <vector>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
+#include "ASTTransformers.h"
 #include "handlers/common.h"
 #include "handlers/exists.h"
 #include "handlers/materialize.h"
@@ -157,8 +169,13 @@ HiddenNames hiddenNamesFor(
   std::set<std::string> physical;
   std::set<std::string> visible;  // names the caller may write itself
   const auto selection = rewriter_handlers::findActiveTableRewrite(options);
-  if (selection.mode == rewriter_handlers::TableRewriteMode::Dynamic) {
-    const auto &args = *selection.dynamic_args;
+  // The database-level handlers (USE, SHOW TABLES / DATABASES, GRANT, …) read
+  // dynamic_args even when a later static option shadows it, so its physical
+  // side is hidden in that case too.
+  const auto *dynamic = selection.mode == rewriter_handlers::TableRewriteMode::Dynamic
+    ? selection.dynamic_args : rewriter_handlers::findDynamicArgs(options);
+  if (dynamic) {
+    const auto &args = *dynamic;
     // Candidates, kept only when the table-reference policy protects them
     // (protectedDatabase): the SI databases count while the surface is active,
     // and reserved_databases only under contract V2, as for every other rule.
@@ -177,13 +194,23 @@ HiddenNames hiddenNamesFor(
       if (rewriter_handlers::protectedDatabase(db, args)) physical.insert(db);
     for (const auto &db : args.known_physical_databases())
       if (!physical.contains(db)) visible.insert(db);
-    if (!args.upstream_logical_database_in_context().empty())
-      visible.insert(args.upstream_logical_database_in_context());
+    // The session's logical database is a name the caller may write only as
+    // one of the names above: given a physical name, it stays hidden.
     for (const auto &[key, upstream] : args.remote_upstreams()) {
       addRemoteAddress(hidden.literals, upstream.addr());
       addSecret(hidden.literals, upstream.password());
     }
-  } else if (selection.mode == rewriter_handlers::TableRewriteMode::Static) {
+  }
+  // Each option hides its own physical side: a name the static option lets
+  // the caller write does not unhide one of the shadowed dynamic option.
+  const auto flush = [&] {
+    for (const auto &db : physical)
+      if (!db.empty() && !visible.contains(db)) hidden.identifiers.push_back(db);
+    physical.clear();
+    visible.clear();
+  };
+  flush();
+  if (selection.mode == rewriter_handlers::TableRewriteMode::Static) {
     const auto &args = *selection.static_args;
     const auto addOrigin = [&visible](const std::string &origin) {
       if (const auto db = databasePart(origin); !db.empty()) visible.insert(std::string(db));
@@ -200,8 +227,7 @@ HiddenNames hiddenNamesFor(
       addSecret(hidden.literals, remote.password());
     }
   }
-  for (const auto &db : physical)
-    if (!db.empty() && !visible.contains(db)) hidden.identifiers.push_back(db);
+  flush();
   return hidden;
 }
 
@@ -232,6 +258,16 @@ void RewriterServiceImpl::doRewrite(
                 << " took_us=" << us << std::endl;
     }
   } _access_log{sql_id, response, t0, original_query.size()};
+
+  // What the table rewrites of this request may add to the statement
+  // (handlers/common.h); checked on a would-be Success below.
+  // The pass that checks a CommonTableExprRewrite body re-enters this
+  // function on the same thread: it draws on the budget already installed,
+  // so a request has one budget however many bodies it carries.
+  rewriter_error::WorkBudget own_expansion_budget(rewriter_handlers::kMaxRewriteExpansionBytes);
+  rewriter_error::WorkBudget &expansion_budget = rewriter_handlers::rewrite_expansion_budget
+    ? *rewriter_handlers::rewrite_expansion_budget : own_expansion_budget;
+  const rewriter_handlers::RewriteExpansionBudgetScope expansion_scope(&expansion_budget);
 
   // RewriteSQLRequest.refuse_metadata_access (handlers/metadata_access.h).
   // Acknowledged before any exit path, so the caller can tell an engine that
@@ -387,6 +423,212 @@ void RewriterServiceImpl::doRewrite(
     rewriter_handlers::registerFieldOnlyChildren(*parsed_ast);
     DB::ASTPtr &ast = parsed_ast;
 
+    // The database-level statements (USE, SHOW TABLES / DATABASES / COLUMNS,
+    // CREATE / DROP DATABASE, GRANT / REVOKE) read dynamic_args even under a
+    // later static option. For such a statement those arguments get the
+    // checks the active path gives them before any statement is read: the
+    // storage-integrity contract and its version, protected_databases, and a
+    // protected database as the session's logical database. The contract
+    // acknowledgement stays with the active option.
+    if (si_selection.mode != rewriter_handlers::TableRewriteMode::Dynamic) {
+      const auto *shadowed = rewriter_handlers::findDynamicArgs(request->options());
+      const auto *as_create = ast->as<DB::ASTCreateQuery>();
+      const auto *as_drop = ast->as<DB::ASTDropQuery>();
+      const bool database_level = ast->as<DB::ASTUseQuery>() || ast->as<DB::ASTShowTablesQuery>()
+        || ast->as<DB::ASTShowColumnsQuery>() || ast->as<DB::ASTShowIndexesQuery>() || ast->as<DB::ASTGrantQuery>()
+        || (as_create && !as_create->table) || (as_drop && !as_drop->table && !as_drop->database_and_tables);
+      if (shadowed && database_level) {
+        std::string shadowed_error;
+        const auto &shadowed_si = shadowed->storage_integrity();
+        const std::string &context = shadowed->upstream_logical_database_in_context();
+        if (rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
+            && shadowed_si.contract_version() != rewriter::STORAGE_INTEGRITY_CONTRACT_V1
+            && shadowed_si.contract_version() != rewriter::STORAGE_INTEGRITY_CONTRACT_V2)
+          shadowed_error = std::string(rewriter_handlers::kStorageIntegrityContractMessage);
+        else if (rewriter_handlers::storageIntegritySurfaceActive(*shadowed)
+                 && !rewriter_handlers::validateStorageIntegrity(*shadowed, &shadowed_error)) {
+        } else if (!rewriter_handlers::validateProtectedDatabases(*shadowed, &shadowed_error)) {
+        } else if (!context.empty() && rewriter_handlers::protectedDatabase(context, *shadowed)) {
+          shadowed_error = rewriter_handlers::protectedDatabaseRejectMessage(context);
+        }
+        if (!shadowed_error.empty()) {
+          response->set_message(shadowed_error);
+          response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
+          return;
+        }
+      }
+    }
+
+    // Dynamic mode: a CommonTableExprRewrite option is applied before any
+    // policy. Its bodies are written into the WITH clauses of the SELECT the
+    // options apply to (a SELECT statement, or the body of an INSERT … SELECT,
+    // CREATE TABLE … AS SELECT or view), the result is formatted, and the
+    // request is answered as that statement with the other options. Every
+    // check, token scan and rewrite then reads what is emitted, with the
+    // scopes the WITH clauses give it; an unreferenced body is not emitted.
+    // The checks that compare a source text with its parse (a literal fold,
+    // `NOT (…)` precedence) and the forms the formatter does not print (a
+    // parametrised alias, a column's SETTINGS) cannot be made on the
+    // formatted text, so the statement and every body are refused for them
+    // here. Static and no-rewrite requests carry no policy and keep the
+    // option pipeline of the SELECT handler.
+    if (si_selection.mode == rewriter_handlers::TableRewriteMode::Dynamic) {
+      DB::ASTPtr select_tree;
+      if (ast->as<DB::ASTSelectWithUnionQuery>() || ast->as<DB::ASTSelectQuery>()
+          || ast->as<DB::ASTSelectIntersectExceptQuery>()) {
+        select_tree = ast;
+      } else if (const auto *insert = ast->as<DB::ASTInsertQuery>()) {
+        select_tree = insert->select;
+      } else if (const auto *create = ast->as<DB::ASTCreateQuery>(); create && create->select) {
+        for (const auto &child : create->children)
+          if (child.get() == create->select) select_tree = child;
+      }
+      const bool has_cte_option = std::any_of(request->options().begin(), request->options().end(), [](const auto &o) {
+        return o.op() == rewriter::RewriteOp::CommonTableExprRewrite;
+      });
+      // A statement the options do not apply to ignores them: it is answered
+      // as sent, with the other options.
+      if (has_cte_option) {
+        const auto refuse = [&](rewriter::RewriteCode code, std::string message) {
+          response->set_code(code);
+          response->set_message(std::move(message));
+        };
+        const auto unsupported = [&] {
+          refuse(rewriter::RewriteCode::UnsupportedStatement, std::string(rewriter_handlers::kUnsupportedStatementMessage));
+        };
+        // Every option body must be a SELECT, referenced or not: anything
+        // else is a malformed option. Only a body the statement references
+        // is written into it, and only those are judged.
+        struct OptionBody {
+          std::string sql;
+          DB::ASTPtr ast;
+          bool source_refused = false;  // a literal fold or `NOT (…)` precedence in its text
+        };
+        std::vector<OptionBody> option_bodies;
+        std::vector<std::string> failed_aliases;
+        for (const auto &option : request->options()) {
+          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite || !select_tree) continue;
+          std::map<std::string, DB::CommonTableExpr> cte_map;
+          std::unordered_map<std::string, DB::ASTPtr> bodies;
+          for (const auto &kv : option.common_table_expr_args().cte_map())
+            cte_map[kv.first] = {kv.second.alias(), kv.second.sql()};
+          for (const auto &[alias, cte] : cte_map) {
+            if (cte.sql.empty()) continue;
+            DB::ASTPtr body;
+            try {
+              DB::ParserQuery body_parser(cte.sql.data() + cte.sql.size(), false);
+              body = rewriter_handlers::parseBounded(body_parser, cte.sql.data(), cte.sql.data() + cte.sql.size());
+            } catch (const DB::Exception &) {
+            }
+            if (!body) {
+              failed_aliases.push_back(alias);
+              continue;
+            }
+            if (!body->as<DB::ASTSelectWithUnionQuery>() && !body->as<DB::ASTSelectQuery>()
+                && !body->as<DB::ASTSelectIntersectExceptQuery>())
+              return refuse(rewriter::RewriteCode::InvalidRewriteRequest,
+                            "common table expression \"" + alias + "\" is not a SELECT query");
+            const auto body_folds = rewriter_handlers::planLiteralFolds(body, cte.sql);
+            const bool source_refused = body_folds.refuse || !body_folds.folds.empty()
+              || rewriter_handlers::notCallPrecedenceDiverges(body, cte.sql);
+            rewriter_handlers::registerFieldOnlyChildren(*body);
+            option_bodies.push_back({cte.sql, body, source_refused});
+            bodies.emplace(alias, std::move(body));
+          }
+          DB::ASTRewriteCTETransformer transformer;
+          transformer.setCTEASTMap(bodies);
+          transformer.setCTEMap(cte_map);
+          transformer.transform(select_tree);
+        }
+        // The bodies the transformer wrote into the statement.
+        std::unordered_set<const DB::IAST *> in_statement;
+        for (std::vector<const DB::IAST *> stack{select_tree.get()}; !stack.empty() && select_tree;) {
+          const DB::IAST *node = stack.back();
+          stack.pop_back();
+          in_statement.insert(node);
+          for (const auto &child : node->children)
+            if (child) stack.push_back(child.get());
+        }
+        std::erase_if(option_bodies, [&](const OptionBody &body) { return !in_statement.contains(body.ast.get()); });
+
+        RewriteSQLResponse source_settings;
+        bool source_settings_refused = false;
+        RewriteSQLRequest inlined;
+        inlined.set_refuse_metadata_access(refuse_metadata);
+        for (const auto &option : request->options())
+          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) *inlined.add_options() = option;
+        if (option_bodies.empty()) {
+          // Nothing was written into the statement: it is answered as sent.
+          inlined.set_sql(original_query);
+        } else {
+          // The checks that read a source spelling run on the texts as
+          // written, the statement's and each inlined body's: the formatted
+          // statement would show them a normalised one.
+          if (refuse_literal_fold || refuse_not_precedence || rewriter_handlers::columnDeclarationHasSettings(ast)
+              || rewriter_handlers::hasIdentifierQueryParameter(ast))
+            return unsupported();
+          // The settings scan is applied to a would-be Success, like the
+          // other refusals decided on the source: a refusal the handlers
+          // issue for the same statement keeps its accessed tables.
+          source_settings_refused = rewriter_handlers::rejectQuerySettings(ast, &source_settings, &original_query);
+          if (refuse_metadata && rewriter_handlers::readsMetadata(ast, original_query))
+            return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                          std::string(rewriter_handlers::kMetadataAccessDisabledMessage));
+          for (const auto &body : option_bodies) {
+            if (body.source_refused) return unsupported();
+            if (!source_settings_refused)
+              source_settings_refused = rewriter_handlers::rejectQuerySettings(body.ast, &source_settings, &body.sql);
+            if (refuse_metadata && rewriter_handlers::readsMetadata(body.ast, body.sql))
+              return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                            std::string(rewriter_handlers::kMetadataAccessDisabledMessage));
+          }
+          auto *insert = ast->as<DB::ASTInsertQuery>();
+          // The parser copies a SELECT's trailing SETTINGS into the INSERT,
+          // and the formatter prints that copy in the header, right after a
+          // column list, where it reads back as the opaque header-SETTINGS
+          // form. Only when the header is positively read with no SETTINGS
+          // of its own is the copy dropped: the clause stays on the SELECT,
+          // and the nested parse copies it again as it does for the
+          // statement written by hand. A header that is not read (a leading
+          // WITH list, FUNCTION, FROM INFILE, …) keeps what the parse holds.
+          if (insert && insert->columns && insert->select && insert->settings_ast
+              && rewriter_handlers::insertHeaderReadWithoutSettings(original_query)) {
+            insert->children.erase(std::remove(insert->children.begin(), insert->children.end(), insert->settings_ast),
+                                   insert->children.end());
+            insert->settings_ast = nullptr;
+          }
+          std::string text = rewriter_handlers::formatAst(ast);
+          // An INSERT … SELECT may carry inline data (`FROM input(…) … FORMAT
+          // Values (…)`), raw bytes the formatter does not print: kept byte
+          // for byte after one newline. After the format name the parser
+          // skips blanks and then one newline, so a space separator would
+          // let it eat the data's own leading blanks and first newline.
+          if (insert && insert->data && insert->end > insert->data) {
+            text += '\n';
+            text.append(insert->data, static_cast<size_t>(insert->end - insert->data));
+          }
+          inlined.set_sql(std::move(text));
+        }
+        RewriteSQLResponse inlined_response;
+        doRewrite(&inlined, &inlined_response);
+        response->CopyFrom(inlined_response);
+        if (source_settings_refused && response->code() == rewriter::RewriteCode::Success) {
+          response->clear_statement_type();
+          response->clear_table_rewrites();
+          response->clear_database_rewrites();
+          response->clear_original_accessed_tables();
+          response->clear_privileges_deltas();
+          response->set_code(source_settings.code());
+          response->set_message(source_settings.message());
+        }
+        for (const auto &alias : failed_aliases) response->add_failed_cte_aliases(alias);
+        if (response->code() != rewriter::RewriteCode::Success) response->set_sql_after_rewrite(original_query);
+        // The nested pass annotated its own refusal.
+        _si_annotate.args = nullptr;
+        return;
+      }
+    }
+
     // Surface the existence-check clause (IF NOT EXISTS / IF EXISTS) as a
     // pure syntactic property of the AST, before any handler runs — so it's
     // accurate even when the statement is later rejected. ASTDropQuery backs
@@ -497,6 +739,15 @@ void RewriterServiceImpl::doRewrite(
       response->set_code(code);
       response->set_message(message);
     };
+    // A rewrite that spent its expansion budget stopped part-way, and its
+    // output is not the statement's rewrite. The output is capped as well: a
+    // handler's formatting stays within a small multiple of what it was given.
+    if (response->code() == rewriter::RewriteCode::Success
+        && (expansion_budget.exhausted()
+            || response->sql_after_rewrite().size()
+                 > 4 * requestSqlBytes(original_query, request->options()) + rewriter_handlers::kMaxRewriteExpansionBytes))
+      refuseAcceptedStatement(rewriter::RewriteCode::RewriteError,
+                              std::string(rewriter_handlers::kRewrittenQueryTooLargeMessage));
     if (refuse_settings && response->code() == rewriter::RewriteCode::Success)
       refuseAcceptedStatement(settings_refusal.code(), settings_refusal.message());
     if (refuse_unrewritten_in_operand && response->code() == rewriter::RewriteCode::Success)

@@ -3,6 +3,7 @@
 
 #include <sstream>
 
+#include "handlers/common.h"
 #include "handlers/storage_integrity.h"
 #include "handlers/table_reference.h"
 
@@ -105,6 +106,12 @@ std::optional<std::string> resolvePhysicalDatabase(
   const std::string &logical_db,
   const rewriter::RewriteTableDynamicArgs &args) {
   if (logical_db.empty()) return std::nullopt;
+  // A protected database is not a logical name, even when database_map also
+  // lists it as a key (spec 2026-09-26 §6). The table-reference preflight
+  // refuses it for the statements it reads; this covers the handlers that
+  // resolve a name it does not (GRANT), and the database-level handlers
+  // under a later static option, where the preflight does not run.
+  if (protectedDatabase(logical_db, args)) return std::nullopt;
   // 1) database_map: virtual/logical -> physical.
   if (auto it = args.database_map().find(logical_db); it != args.database_map().end()) {
     return it->second;
@@ -322,10 +329,17 @@ void recordAccessedTable(
   const std::string &origin_table,
   const TableRewriteSelection &selection) {
   if (origin_table.empty()) return;
+  if (rewrite_expansion_budget && rewrite_expansion_budget->exhausted()) return;
+  const auto resolution = resolveAccessedTable(origin_db, origin_table, selection);
+  // The record copies the mapped names (option strings) once per target:
+  // charged to the request's expansion budget, and not made once it is
+  // spent (doRewrite refuses the request).
+  if (!chargeRewriteExpansion(origin_db.size() + origin_table.size() + resolution.logical_database.size()
+                              + resolution.physical_database.size() + kRewriteExpansionNodeBytes))
+    return;
   auto *entry = response->add_original_accessed_tables();
   entry->set_original_database(origin_db);
   entry->set_original_table(origin_table);
-  const auto resolution = resolveAccessedTable(origin_db, origin_table, selection);
   entry->set_logical_database(resolution.logical_database);
   entry->set_physical_database(resolution.physical_database);
   entry->set_is_remote(resolution.is_remote);

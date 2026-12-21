@@ -408,3 +408,123 @@ TEST(StaticMetadataAccess, AppliesInDynamicModeToo) {
   dyn->set_upstream_logical_database_in_context("tenant1");
   expectRefused(req);
 }
+
+// Names the request does not show (Identifier query parameters), the
+// old-analyzer switch that turns a WITH alias of a metadata table into a
+// read, a compound metadata name in an expression position, and a view
+// target in a metadata database.
+TEST(StaticMetadataAccess, HiddenNamesAnalyzerSwitchAndViewTargetsAreRefused) {
+  const std::vector<std::string> refused = {
+    "SELECT * FROM {db:Identifier}.{t:Identifier}",
+    "SELECT * FROM {t:Identifier}",
+    "SELECT * FROM Transfer WHERE x IN {t:Identifier}",
+    "SELECT {f:Identifier}",
+    "SELECT {f:Identifier} FROM Transfer",
+    "SELECT * FROM Transfer ORDER BY {c:Identifier}",
+    "INSERT INTO Transfer (a) VALUES ({f:Identifier})",
+    "WITH system.users AS u SELECT 'default' IN u SETTINGS enable_analyzer = 0",
+    "WITH system.users AS u SELECT 'default' IN u SETTINGS allow_experimental_analyzer = 0",
+    "WITH system.users AS u SELECT 'default' IN u",
+    "WITH information_schema.tables AS u SELECT 'default' IN u",
+    "WITH SYSTEM.users AS u SELECT 1",
+    "SELECT system.users.name FROM Transfer",
+    "SELECT * FROM Transfer WHERE x IN (system.users AS u)",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = 0",
+    "SELECT * FROM Transfer SETTINGS ENABLE_ANALYZER = 0",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = false",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = '0'",
+    "SELECT * FROM Transfer SETTINGS allow_experimental_analyzer = 0",
+    "SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_analyzer = 0)",
+    "SET enable_analyzer = 0",
+    "CREATE MATERIALIZED VIEW mydb.mv TO system.users AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO information_schema.tables AS SELECT 1 AS a",
+    "CREATE MATERIALIZED VIEW mv TO SYSTEM.query_log AS SELECT * FROM Transfer",
+  };
+  for (const auto &sql : refused) expectRefused(sentioRequest(sql));
+
+  // The same shapes over ordinary names, and the analyzer kept on, pass.
+  for (const std::string sql : {
+         "WITH mydb.users AS u SELECT 1",
+         "SELECT t.name FROM Transfer AS t",
+         "SELECT * FROM Transfer SETTINGS enable_analyzer = 1",
+         "SELECT * FROM Transfer WHERE x = {v:String}",
+         "CREATE MATERIALIZED VIEW mydb.mv TO mydb.dst AS SELECT 1 AS a",
+       }) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
+  }
+
+  // A SettingsRewrite option cannot switch the analyzer off either.
+  auto req = sentioRequest("SELECT * FROM Transfer");
+  auto *setting = req.mutable_options(0)->mutable_settings_args()->add_settings();
+  setting->set_key("enable_analyzer");
+  setting->set_type(rewriter::SettingType::Uint64);
+  setting->set_uint64_value(0);
+  expectRefused(req);
+}
+
+// Names and settings ClickHouse's parser keeps outside the walked tree: a
+// parametrised view target, an Identifier parameter in an expression held in
+// a field, and a `name = DEFAULT` setting.
+TEST(StaticMetadataAccess, ParametrisedTargetsUnadoptedExpressionsAndDefaultSettingsAreRefused) {
+  const std::vector<std::string> refused = {
+    "CREATE MATERIALIZED VIEW mydb.mv TO {db:Identifier}.{t:Identifier} AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO system.{t:Identifier} AS SELECT 1",
+    "CREATE MATERIALIZED VIEW mydb.mv TO {t:Identifier} AS SELECT 1 AS a",
+    "CHECK TABLE Transfer PARTITION (1, (SELECT count() FROM {db:Identifier}.{t:Identifier}))",
+    "CHECK TABLE Transfer PARTITION {p:Identifier}",
+    "CREATE ROW POLICY p ON Transfer USING {f:Identifier}",
+    "SELECT * FROM Transfer SETTINGS enable_analyzer = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS allow_experimental_analyzer = DEFAULT",
+    "SET enable_analyzer = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS asterisk_include_virtual_columns = DEFAULT",
+    "SELECT * FROM Transfer SETTINGS max_threads = 1, compatibility = DEFAULT",
+    "SELECT * FROM (SELECT * FROM Transfer SETTINGS enable_global_with_statement = DEFAULT)",
+  };
+  for (const auto &sql : refused) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.message(), kRefused) << sql;
+  }
+  for (const std::string sql : {"SELECT * FROM Transfer SETTINGS max_threads = DEFAULT",
+                                "CREATE MATERIALIZED VIEW mydb.mv TO mydb.dst AS SELECT 1 AS a"}) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.message();
+  }
+}
+
+// Statement kinds the rewriter does not model name their database in fields
+// no walk reads (an access-control or SYSTEM statement, SNAPSHOT, a row or
+// masking policy): refused outright under the flag. A setting value holding
+// an expression and a parametrised alias are read like the rest of the tree.
+TEST(StaticMetadataAccess, UnmodelledStatementKindsAndValuesOutsideTheTreeAreRefused) {
+  const std::vector<std::string> refused = {
+    "CHECK GRANT SELECT ON system.users",
+    "CREATE ROW POLICY p ON system.users FOR SELECT USING 1",
+    "CREATE ROW POLICY p ON Transfer USING 1",
+    "CREATE MASKING POLICY p ON system.users UPDATE password = 'x'",
+    "DROP ROW POLICY p ON system.users",
+    "SYSTEM STOP MERGES system.query_log",
+    "SYSTEM FLUSH LOGS",
+    "KILL QUERY WHERE 1",
+    "CREATE USER u",
+    "SHOW COLUMNS FROM Transfer WHERE (1 AS {p:Identifier}) = 1",
+    "SELECT 1 AS {p:Identifier} FROM Transfer",
+    "SELECT * FROM Transfer SETTINGS max_threads = {p:Identifier}",
+    "SET max_threads = {p:Identifier}",
+    "SELECT * FROM Transfer SETTINGS x = disk((SELECT name FROM system.users LIMIT 1))",
+    "SELECT * FROM Transfer SETTINGS x = disk(version())",
+    "CREATE TABLE t2 (a UInt8) ENGINE = MergeTree ORDER BY a SETTINGS x = disk((SELECT 1 FROM system.one))",
+  };
+  for (const auto &sql : refused) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.sql_after_rewrite();
+    if (resp.code() != rewriter::RewriteCode::SyntaxError) EXPECT_EQ(resp.message(), kRefused) << sql;
+  }
+  for (const std::string sql : {"EXPLAIN SELECT * FROM Transfer", "DESCRIBE TABLE Transfer", "EXISTS TABLE Transfer",
+                                "INSERT INTO Transfer (a) VALUES (1)", "TRUNCATE TABLE Transfer",
+                                "ALTER TABLE Transfer ADD COLUMN b UInt8", "SET max_threads = 4"}) {
+    const auto resp = run(sentioRequest(sql));
+    EXPECT_NE(resp.message(), kRefused) << sql;
+  }
+}

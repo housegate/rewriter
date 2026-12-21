@@ -144,6 +144,10 @@ bool applyStaticLookup(
   case StaticLookupOutcome::Status::Matched: {
     const std::string effective_new_db =
       lookup.new_db.empty() ? origin_db : lookup.new_db;
+    // The mapped names are option strings copied once per target: charged to
+    // the request's expansion budget. A spent budget refuses the request
+    // (doRewrite).
+    if (!chargeRewriteExpansion(lookup.new_db.size() + lookup.new_table.size())) return true;
     if (!lookup.new_db.empty()) set_db(lookup.new_db);
     set_table(lookup.new_table);
     recordTableRewrite(response, origin_db, origin_table,
@@ -176,6 +180,8 @@ bool rewriteOneTarget(
   // and CREATE TABLE AS's source flow through here too, so each gets its
   // own entry. Called only from non-SELECT single-target handlers; SELECT
   // populates the field via its own pre-rewrite AST walk.
+  // Nothing more is resolved or copied for a request whose budget is spent.
+  if (rewrite_expansion_budget && rewrite_expansion_budget->exhausted()) return true;
   recordAccessedTable(response, origin_db, origin_table, sel);
   switch (sel.mode) {
   case TableRewriteMode::None:
@@ -199,6 +205,7 @@ bool rewriteOneTarget(
             "remote() can only appear as a SELECT-side table function");
       return false;
     }
+    if (!chargeRewriteExpansion(outcome.physical_db.size() + outcome.new_table.size())) return true;
     set_db(outcome.physical_db);
     set_table(outcome.new_table);
     recordTableRewrite(response, origin_db, origin_table,
@@ -314,16 +321,18 @@ bool rejectStorageIntegrityWriteTarget(
   if (!hasActiveStorageIntegrity(sel) || table.empty()) return false;
   const auto &args = *sel.dynamic_args;
   if (auto hit = lookupStorageIntegrity(database, table, args)) {
-    recordAccessedTable(response, database, table, sel);
+    // Recorded on the two refusals only. The allowed branch used to record
+    // and then remove the last entry, which recordAccessedTable no longer
+    // guarantees it appended (it makes no record once the request's budget
+    // is spent).
     std::string logical;
     if (!authorizeStorageIntegrityLogical(database, args, &logical)) {
+      recordAccessedTable(response, database, table, sel);
       rejectInvalidRequest(response, storageIntegrityUnauthorizedMessage(logical));
       return true;
     }
-    if (allow_authorized_logical) {
-      response->mutable_original_accessed_tables()->RemoveLast();
-      return false;
-    }
+    if (allow_authorized_logical) return false;
+    recordAccessedTable(response, database, table, sel);
     rejectUnsupported(response,
       storageIntegrityAppendOnlyMessage(hit->logical_key, args));
     return true;
@@ -359,9 +368,13 @@ void prependAccessedTable(rewriter::RewriteSQLResponse *response,
                           const TableRewriteSelection &sel,
                           const std::string &database,
                           const std::string &table) {
-  recordAccessedTable(response, database, table, sel);
   auto *list = response->mutable_original_accessed_tables();
-  for (int i = list->size() - 1; i > 0; --i) list->SwapElements(i, i - 1);
+  const int before = list->size();
+  recordAccessedTable(response, database, table, sel);
+  // Moved to the front only when a record was made (none is once the
+  // request's budget is spent).
+  if (list->size() > before)
+    for (int i = list->size() - 1; i > 0; --i) list->SwapElements(i, i - 1);
   if (sel.mode == TableRewriteMode::Dynamic) {
     const auto outcome = applyDynamicRewrite(database, table, *sel.dynamic_args, "write target");
     if (outcome.status == DynamicRewriteStatus::OK)
@@ -445,12 +458,10 @@ bool preflightStorageIntegrityWrite(
   if (auto *drop = ast->as<DB::ASTDropQuery>()) {
     const bool plain_si_drop = storageIntegrityPlainDrop(*drop, sel);
     if (drop->database_and_tables) {
-      for (const auto &single : drop->getRewrittenASTsOfSingleTable(ast)) {
-        const auto *one = single->as<DB::ASTDropQuery>();
-        if (one && rejectStorageIntegrityWriteTarget(
-              response, sel, one->getDatabase(), one->getTable(), plain_si_drop)) {
-          return true;
-        }
+      // Read target by target: getRewrittenASTsOfSingleTable clones the
+      // whole statement once per target.
+      for (const auto &[database, table] : dropTargets(*drop)) {
+        if (rejectStorageIntegrityWriteTarget(response, sel, database, table, plain_si_drop)) return true;
       }
       return false;
     }
@@ -867,6 +878,14 @@ WriteDispatchResult handleWriteQuery(DB::ASTPtr ast,
       // (otherwise we reject below), so physical_database stays empty.
       recordAccessedDatabase(response, target_db, dynamic);
 
+      // A protected database is not a name the caller may create. The
+      // table-reference preflight refuses it when these arguments are the
+      // active option; under a later static option this is the only check.
+      if (protectedDatabase(target_db, *dynamic)) {
+        rejectInvalidRequest(response, protectedDatabaseRejectMessage(target_db));
+        return WriteDispatchResult::Rejected;
+      }
+
       // Check 1: target logical DB already mapped in database_map → reject
       // (mirrors "database already exists" for the proxy's view of the
       // world). IF NOT EXISTS lets us silently fall through to the debug
@@ -1042,6 +1061,12 @@ WriteDispatchResult handleWriteQuery(DB::ASTPtr ast,
       // IF EXISTS miss we still record the access (with empty physical) so
       // downstream sees the attempted target.
       recordAccessedDatabase(response, target_db, dynamic);
+
+      // As for CREATE DATABASE above.
+      if (protectedDatabase(target_db, *dynamic)) {
+        rejectInvalidRequest(response, protectedDatabaseRejectMessage(target_db));
+        return WriteDispatchResult::Rejected;
+      }
 
       const auto db_map_it = dynamic->database_map().find(target_db);
       if (db_map_it == dynamic->database_map().end()) {
