@@ -438,6 +438,9 @@ bool rewriteHasColumnInTable(const DB::ASTPtr &body,
   for (size_t i = 0; i < calls.size(); ++i) {
     auto &children = calls[i]->arguments->children;
     const auto &target = targets[i];
+    // The physical names are option strings: charged like every rewrite. A
+    // spent budget refuses the request (doRewrite).
+    if (!chargeRewriteExpansion(target.outcome.physical_db.size() + target.outcome.new_table.size())) return true;
     children[children.size() - 3] = DB::makeRewriterAST<DB::ASTLiteral>(target.outcome.physical_db);
     children[children.size() - 2] = DB::makeRewriterAST<DB::ASTLiteral>(target.outcome.new_table);
     (*response->mutable_table_rewrites())[target.database + "." + target.table] =
@@ -959,6 +962,12 @@ void applyPendingToSelect(DB::ASTSelectQuery *select, const PendingSelectTransfo
 void applyPendingSelectTransforms(DB::ASTPtr ast, PendingSelectTransforms &pending) {
   if (pending.empty() || !ast) return;
   if (auto *select = ast->as<DB::ASTSelectQuery>()) {
+    // Every top-level SELECT of a UNION gets its own copy of the option's
+    // setting values: charged to the request's expansion budget. A spent
+    // budget refuses the request (doRewrite).
+    uint64_t bytes = 0;
+    for (const auto &setting : pending.settings) bytes += setting.name.size() + setting.string_value.size();
+    if (!chargeRewriteExpansion(bytes)) return;
     applyPendingToSelect(select, pending);
     return;
   }

@@ -13855,3 +13855,43 @@ TEST(RewriteHardening, GrantOnStorageIntegrityTableUnderShadowedDynamicArgs) {
   AddEmptyStaticOption(req);
   EXPECT_EQ(RunDirectRewrite(std::move(req)).code(), rewriter::RewriteCode::Success);
 }
+
+// Rewrites that copy option strings into the statement draw on the request
+// budget when they are made, not only on the size of the formatted output: a
+// hasColumnInTable pair replaced by long physical names, and SettingsRewrite
+// values added to every top-level SELECT of a UNION. The statements below
+// stay under the output cap (the padding raises it) and over the budget.
+TEST(RewriteHardening, OptionStringsCopiedIntoTheStatementAreBudgeted) {
+  const std::string too_large = "rewritten query exceeds maximum supported size";
+  const std::string padding = " /*" + std::string(1024 * 1024, 'p') + "*/";
+  const std::string value(4000, 'x');
+  const auto lookups = [&](int calls) {
+    std::string sql = "SELECT hasColumnInTable('db1', 'j', 'v')";
+    for (int i = 1; i < calls; ++i) sql += ", hasColumnInTable('db1', 'j', 'v')";
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql + padding);
+    AddTableRefOption(req, false)->add_extra_arguments(value);
+    return req;
+  };
+  const auto unionOf = [&](int arms) {
+    std::string sql = "SELECT 1";
+    for (int i = 1; i < arms; ++i) sql += " UNION ALL SELECT 1";
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql + padding);
+    auto *opt = req.add_options();
+    opt->set_op(rewriter::RewriteOp::SettingsRewrite);
+    auto *setting = opt->mutable_settings_args()->add_settings();
+    setting->set_key("log_comment");
+    setting->set_type(rewriter::SettingType::String);
+    setting->set_string_value(value);
+    return req;
+  };
+  for (const bool lookup : {true, false}) {
+    SCOPED_TRACE(lookup ? "hasColumnInTable" : "SettingsRewrite");
+    const auto large = RunDirectRewrite(lookup ? lookups(8500) : unionOf(8500));
+    EXPECT_EQ(large.code(), rewriter::RewriteCode::RewriteError) << large.sql_after_rewrite().size();
+    EXPECT_EQ(large.message(), too_large);
+    const auto small = RunDirectRewrite(lookup ? lookups(100) : unionOf(100));
+    EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
+  }
+}
