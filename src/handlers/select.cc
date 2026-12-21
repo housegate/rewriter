@@ -6,7 +6,9 @@
 #include <Parsers/ASTFunction.h>
 #include <Parsers/ASTIdentifier.h>
 #include <Parsers/ASTLiteral.h>
+#include <Parsers/ASTSelectIntersectExceptQuery.h>
 #include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/ASTSetQuery.h>
 #include <Parsers/ASTSubquery.h>
 #include <Parsers/ASTTablesInSelectQuery.h>
@@ -1083,13 +1085,71 @@ bool rejectUnresolvedUnqualifiedTable(
   return true;
 }
 
+// Dynamic mode: inlines the caller-supplied CommonTableExprRewrite bodies into
+// `ast` before any check runs, so the guards, the unresolved-name check and
+// the rewrite walk all read the one tree that is emitted (the bodies used to
+// be inlined after them, by applyRewriteOptions, and most guards never saw
+// them). `originals` is what the caller collected from the statement and the
+// bodies, with the option aliases erased by name. The transformer inlines an
+// alias once, at the first SELECT that mentions it, and skips a SELECT whose
+// own WITH already defines the name, so a reference can stay a table read
+// that `originals` no longer holds (`WITH 1 AS c SELECT * FROM c`, a
+// reference inside view(), a later UNION arm). Such a statement is refused:
+// every table the final tree reads must be one the checks saw. Returns false
+// after the refusal.
+bool inlineOptionCtes(
+  const google::protobuf::RepeatedPtrField<rewriter::RewriteOption> &options,
+  const DB::ASTPtr &ast,
+  const std::vector<ParsedCTEASTMap> &preparsed_cte_ast_maps,
+  const AccessedTables &originals,
+  rewriter::RewriteSQLResponse *response) {
+  for (const auto &cte_map : preparsed_cte_ast_maps) {
+    for (const auto &[alias, body] : cte_map) {
+      if (body && (body->as<DB::ASTSelectWithUnionQuery>() || body->as<DB::ASTSelectQuery>()
+                   || body->as<DB::ASTSelectIntersectExceptQuery>()))
+        continue;
+      response->clear_table_rewrites();
+      response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
+      response->set_message("common table expression \"" + alias + "\" is not a SELECT query");
+      return false;
+    }
+  }
+  size_t index = 0;
+  for (const auto &option : options) {
+    if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) continue;
+    if (index >= preparsed_cte_ast_maps.size()) break;
+    std::map<std::string, DB::CommonTableExpr> cte_map;
+    for (const auto &kv : option.common_table_expr_args().cte_map())
+      cte_map[kv.first] = {kv.second.alias(), kv.second.sql()};
+    DB::ASTRewriteCTETransformer transformer;
+    transformer.setCTEASTMap(preparsed_cte_ast_maps[index++]);
+    transformer.setCTEMap(cte_map);
+    DB::ASTPtr root = ast;
+    transformer.transform(root);
+  }
+  AccessedTables inlined;
+  collectAccessedTablePairsFromAST(ast, inlined);
+  for (const auto &[key, pair] : inlined) {
+    if (originals.contains(key)) continue;
+    // The statement's final answer: a write statement's own target entries
+    // are dropped, as for an unresolved name.
+    response->clear_table_rewrites();
+    response->set_code(rewriter::RewriteCode::InvalidRewriteRequest);
+    response->set_message("common table expression \"" + key.written
+                          + "\" does not bind every reference to its name");
+    return false;
+  }
+  return true;
+}
+
 } // namespace
 
 DB::ASTPtr applyRewriteOptions(
   const google::protobuf::RepeatedPtrField<rewriter::RewriteOption> &options,
   DB::ASTPtr ast,
   const std::vector<ParsedCTEASTMap> *preparsed_cte_ast_maps,
-  std::map<std::string, std::string> *out_table_rewrites) {
+  std::map<std::string, std::string> *out_table_rewrites,
+  bool ctes_inlined) {
   // The tenant-filtered system derived tables this call injects are not
   // re-walked by the post-CTE re-apply below.
   const InjectedSystemTenantTablesScope injected_system_tenant_scope;
@@ -1237,6 +1297,8 @@ DB::ASTPtr applyRewriteOptions(
       break;
     }
     case rewriter::RewriteOp::CommonTableExprRewrite: {
+      // The caller inlined the bodies already (inlineOptionCtes).
+      if (ctes_inlined) break;
       flushPendingSelect();
       DB::ASTRewriteCTETransformer cte_transformer = DB::ASTRewriteCTETransformer();
       const auto &ctes = option.common_table_expr_args().cte_map();
@@ -1324,6 +1386,9 @@ void handleSelectQuery(DB::ASTPtr ast,
   // before applyRewriteOptions mutates the AST — the selection itself is
   // option-config, not AST state, so there's no ordering hazard.
   const auto selection = findActiveTableRewrite(request->options());
+  const bool ctes_inlined = selection.mode == TableRewriteMode::Dynamic && !preparsed_cte_ast_maps.empty();
+  if (ctes_inlined && !inlineOptionCtes(request->options(), ast, preparsed_cte_ast_maps, originals, response))
+    return;
 
   // Classification is established before any reject or AST mutation. This is
   // the downstream fail-closed proof for unauthorized logical SI targets and
@@ -1395,7 +1460,7 @@ void handleSelectQuery(DB::ASTPtr ast,
                                        rewriter::RewriteCode::InvalidRewriteRequest)) return;
 
   std::map<std::string, std::string> table_rewrites;
-  ast = applyRewriteOptions(request->options(), ast, &preparsed_cte_ast_maps, &table_rewrites);
+  ast = applyRewriteOptions(request->options(), ast, &preparsed_cte_ast_maps, &table_rewrites, ctes_inlined);
 
   // Cross-shard correctness pass: any JOIN/IN that mixes a remote() source
   // with a local-table reference would otherwise fail on the remote shard
@@ -1534,6 +1599,8 @@ void rewriteEmbeddedBody(
   }
 
   const auto selection = findActiveTableRewrite(options);
+  const bool ctes_inlined = selection.mode == TableRewriteMode::Dynamic && !preparsed_cte_ast_maps.empty();
+  if (ctes_inlined && !inlineOptionCtes(options, body, preparsed_cte_ast_maps, originals, response)) return;
 
   populateAccessedTables(originals, selection, response);
   if (!validateStorageIntegritySelectTargets(
@@ -1592,7 +1659,7 @@ void rewriteEmbeddedBody(
 
   std::map<std::string, std::string> table_rewrites;
   body = applyRewriteOptions(options, body, &preparsed_cte_ast_maps,
-                             &table_rewrites);
+                             &table_rewrites, ctes_inlined);
 
   // Cross-shard correctness pass — a view body that joins a remote() source
   // with a local table would otherwise fail on the remote shard.

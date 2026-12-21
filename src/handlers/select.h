@@ -37,11 +37,16 @@ void handleSelectQuery(DB::ASTPtr ast,
 // appended as "origin" -> "rewritten" (later writes overwrite earlier ones
 // if the same identifier is visited twice). Pass nullptr to skip the
 // bookkeeping.
+//
+// `ctes_inlined`: the caller already inlined the CommonTableExprRewrite
+// bodies into `ast` (the dynamic-mode SELECT paths do, before their checks),
+// so those options are skipped here.
 DB::ASTPtr applyRewriteOptions(
   const google::protobuf::RepeatedPtrField<rewriter::RewriteOption> &options,
   DB::ASTPtr ast,
   const std::vector<ParsedCTEASTMap> *preparsed_cte_ast_maps = nullptr,
-  std::map<std::string, std::string> *out_table_rewrites = nullptr);
+  std::map<std::string, std::string> *out_table_rewrites = nullptr,
+  bool ctes_inlined = false);
 
 // Rewrite a SELECT subtree embedded in a DDL statement — the body of a
 // CREATE VIEW / CREATE MATERIALIZED VIEW. Applies the full rewrite-option
