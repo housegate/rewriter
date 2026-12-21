@@ -8504,7 +8504,6 @@ TEST(TableRefLookup, MatchesRewriterGo) {
   // reported after the statement's own tables unless one is the same table.
   struct Rewritten { const char *sql; const char *call; std::vector<std::pair<std::string, std::string>> accessed; };
   const std::vector<Rewritten> rewritten = {
-    {"SELECT hasColumnInTable('h', 'db1', 'j', 'v')", "hasColumnInTable('h', 'phys', 'db1.j', 'v')", {{"db1", "j"}}},
     {"SELECT HASCOLUMNINTABLE('db1', 'j', 'v')", "HASCOLUMNINTABLE('phys', 'db1.j', 'v')", {{"db1", "j"}}},
     {"SELECT * FROM db1.o WHERE hasColumnInTable('db1', 'z', 'a')", "hasColumnInTable('phys', 'db1.z', 'a')", {{"db1", "o"}, {"db1", "z"}}},
     {"SELECT hasColumnInTable('db1', 'j', 'v') FROM db1.o", "hasColumnInTable('phys', 'db1.j', 'v')", {{"db1", "o"}, {"db1", "j"}}},
@@ -13176,4 +13175,49 @@ TEST(TableRefUnmapped, Refused) {
   stat.set_sql("SELECT * FROM default.t");
   AddEmptyStaticOption(stat);
   EXPECT_EQ(RunDirectRewrite(stat).code(), rewriter::RewriteCode::Success);
+}
+
+// ---- Hardening regressions ---------------------------------------------------
+
+// hasColumnInTable's longer overloads lead with a hostname[, user[, password]]
+// and make ClickHouse connect to that server. Only the local three-argument
+// form is rewritten; every other arity is refused in each rewritten position,
+// in both SI states (deliberately stricter than rewriter-go, which rewrites
+// the hostname forms).
+TEST(RewriteHardening, RemoteHasColumnInTableIsRefused) {
+  const std::string unresolved = "hasColumnInTable target \"\" does not resolve through the caller's databases";
+  struct Case { const char *sql; rewriter::RewriteCode code; };
+  const auto invalid = rewriter::RewriteCode::InvalidRewriteRequest;
+  const auto unsupported = rewriter::RewriteCode::UnsupportedStatement;
+  const std::vector<Case> cases = {
+    {"SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v')", invalid},
+    {"SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v', 'u')", invalid},
+    {"SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v', 'u', 'p')", invalid},
+    {"SELECT hasColumnInTable('h', 'x', 'db1', 'j', 'v', 'u', 'p')", invalid},
+    {"SELECT HASCOLUMNINTABLE('attacker:9000', 'db1', 'j', 'v')", invalid},
+    {"SELECT * FROM db1.o WHERE hasColumnInTable('attacker:9000', 'db1', 'j', 'v')", invalid},
+    {"SELECT * FROM view(SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v'))", invalid},
+    {"SELECT hasColumnInTable('db1', 'j', 'v'), hasColumnInTable('attacker:9000', 'db1', 'j', 'v')", invalid},
+    {"INSERT INTO db1.o SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v')", unsupported},
+    {"CREATE TABLE db1.n ENGINE = Memory AS SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v') AS c", unsupported},
+    {"CREATE VIEW db1.vv AS SELECT hasColumnInTable('attacker:9000', 'db1', 'j', 'v') AS c", invalid},
+  };
+  for (const bool si : {false, true}) {
+    for (const auto &c : cases) {
+      SCOPED_TRACE(std::string(c.sql) + (si ? " [V2]" : " [inactive]"));
+      const auto resp = RunTableRef(c.sql, si);
+      EXPECT_EQ(resp.code(), c.code) << resp.sql_after_rewrite();
+      // The message names the function as written.
+      std::string message = resp.message();
+      if (const auto pos = message.find("HASCOLUMNINTABLE"); pos != std::string::npos)
+        message.replace(pos, 16, "hasColumnInTable");
+      EXPECT_EQ(message, unresolved);
+      EXPECT_EQ(resp.sql_after_rewrite(), c.sql);
+      EXPECT_EQ(resp.sql_after_rewrite().find("phys"), std::string::npos);
+    }
+    // The local form is still rewritten.
+    const auto local = RunTableRef("SELECT hasColumnInTable('db1', 'j', 'v')", si);
+    EXPECT_EQ(local.code(), rewriter::RewriteCode::Success) << local.message();
+    EXPECT_EQ(local.sql_after_rewrite(), "SELECT hasColumnInTable('phys', 'db1.j', 'v')");
+  }
 }

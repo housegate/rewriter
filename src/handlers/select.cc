@@ -370,9 +370,8 @@ void collectHasColumnInTableCalls(const DB::ASTPtr &node, std::vector<DB::ASTFun
   for (const auto &child : node->children) collectHasColumnInTableCalls(child, out);
 }
 
-// One hasColumnInTable call's (database, table) literals (its last two
-// arguments before the column name; a leading host[, user[, password]]
-// shifts them) and their resolution. `resolved` only for a pair of non-empty,
+// One hasColumnInTable call's (database, table) literals (the first two of
+// its three arguments) and their resolution. `resolved` only for a pair of non-empty,
 // dot-free string literals naming an ordinary mapped table, as rewriter-go's
 // decideStringLookup reads the two names ClickHouse reads.
 struct HasColumnInTableTarget {
@@ -387,7 +386,10 @@ HasColumnInTableTarget resolveHasColumnInTable(const DB::ASTFunction &fn,
                                                const rewriter::RewriteTableDynamicArgs &args) {
   HasColumnInTableTarget target;
   const auto &children = fn.arguments->children;
-  if (children.size() < 3) return target;
+  // Only the local (database, table, column) form. The longer overloads lead
+  // with a hostname[, user[, password]] and make ClickHouse connect to that
+  // server: they are never rewritten, so the call is refused as unresolved.
+  if (children.size() != 3) return target;
   const auto *db_literal = children[children.size() - 3]->as<DB::ASTLiteral>();
   const auto *table_literal = children[children.size() - 2]->as<DB::ASTLiteral>();
   if (!db_literal || !table_literal || db_literal->value.getType() != DB::Field::Types::String
