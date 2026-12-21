@@ -13221,3 +13221,69 @@ TEST(RewriteHardening, RemoteHasColumnInTableIsRefused) {
     EXPECT_EQ(local.sql_after_rewrite(), "SELECT hasColumnInTable('phys', 'db1.j', 'v')");
   }
 }
+
+// An INSERT's inline VALUES rows are parsed apart from the statement. The
+// members ClickHouse's parser keeps outside `children` (a WINDOW definition,
+// an APPLY lambda or its parameters) are adopted in a row as in the
+// statement, and the lambda, APPLY-lookup, deployment-identity and
+// `_database` checks read the rows, so a read hidden there is refused like
+// the same read written directly in the row.
+TEST(RewriteHardening, ValuesRowFieldOnlyMembersAreChecked) {
+  const auto invalid = rewriter::RewriteCode::InvalidRewriteRequest;
+  const auto unsupported = rewriter::RewriteCode::UnsupportedStatement;
+  struct Case { std::string row; rewriter::RewriteCode code; std::string message; };
+  const std::vector<Case> cases = {
+    // A read inside a WINDOW definition.
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY (SELECT max(a) FROM db2.x))))", unsupported,
+     "statement is not supported"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY (SELECT max(a) FROM db1.p))))", unsupported,
+     "statement is not supported"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY (SELECT max(a) FROM phys.x))))", invalid,
+     "protected database phys is not addressable"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY (SELECT count() FROM system.users))))", unsupported,
+     "system table system.users is not accessible"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY (SELECT max(a) FROM {t:Identifier}))))", invalid,
+     "query parameters are not supported in a database or table position"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY dictGet('db2.d', 'v', 1))))", invalid,
+     "dictGet target \"db2.d\" does not resolve through the caller's databases"},
+    {"((SELECT count() OVER w WINDOW w AS (ORDER BY _database)))", unsupported,
+     "virtual column _database is not accessible"},
+    // A read inside an APPLY lambda, and an APPLY naming a lookup or an
+    // identity function.
+    {"((SELECT * APPLY(x -> (SELECT max(a) FROM db2.x)) FROM (SELECT 1 AS a)))", unsupported,
+     "statement is not supported"},
+    {"((SELECT * APPLY(x -> x IN db2.x) FROM (SELECT 1 AS a)))", unsupported, "statement is not supported"},
+    {"((SELECT * APPLY(dictGet('db2.d', 'v')) FROM (SELECT 1 AS a)))", invalid,
+     "dictGet target \"db2.d\" does not resolve through the caller's databases"},
+    {"((SELECT * APPLY(getMacro) FROM (SELECT 'shard' AS a)))", unsupported, "function getMacro is not accessible"},
+    {"((SELECT * APPLY(hostName) FROM (SELECT 1 AS a)))", unsupported, "function hostName is not accessible"},
+    {"((SELECT _database FROM (SELECT 1 AS a)))", unsupported, "virtual column _database is not accessible"},
+    {"((SELECT x._database FROM (SELECT 1 AS a) AS x))", unsupported, "virtual column _database is not accessible"},
+  };
+  for (const auto &c : cases) {
+    for (const std::string prefix : {"INSERT INTO db1.o VALUES ", "INSERT INTO db1.o (a) VALUES (1), ",
+                                     "INSERT INTO db1.o FORMAT Values "}) {
+      const std::string sql = prefix + c.row;
+      SCOPED_TRACE(sql);
+      const auto resp = RunTableRef(sql);
+      EXPECT_EQ(resp.code(), c.code) << resp.message();
+      EXPECT_EQ(resp.message(), c.message);
+      EXPECT_EQ(resp.sql_after_rewrite(), sql);
+      // With the storage-integrity surface active the answer may be an SI
+      // message, but it is never Success.
+      const auto active = RunTableRef(sql, /*si=*/true);
+      EXPECT_NE(active.code(), rewriter::RewriteCode::Success) << active.sql_after_rewrite();
+      EXPECT_EQ(active.sql_after_rewrite(), sql);
+    }
+  }
+  // Rows that read nothing are still accepted.
+  for (const char *sql : {"INSERT INTO db1.o VALUES (1, 'a')", "INSERT INTO db1.o VALUES (1 + 1, lower('A')), (2, 'b')",
+                          "INSERT INTO db1.o VALUES ((SELECT count() OVER w WINDOW w AS (ORDER BY 1)))",
+                          "INSERT INTO db1.o VALUES (arrayMap(x -> x + 1, [1, 2]))"}) {
+    SCOPED_TRACE(sql);
+    for (const bool si : {false, true}) {
+      const auto resp = RunTableRef(sql, si);
+      EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    }
+  }
+}

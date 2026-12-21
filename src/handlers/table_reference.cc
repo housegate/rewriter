@@ -1359,7 +1359,12 @@ std::optional<DB::ASTs> parseValuesRows(const char *begin, const char *end) {
         if (depth == 0) return std::nullopt;
         if (--depth == 0) {
           DB::ParserExpressionList parser(/*allow_alias_without_as_keyword=*/false);
-          rows.push_back(parseBounded(parser, row_begin, tok.begin));
+          DB::ASTPtr row = parseBounded(parser, row_begin, tok.begin);
+          // A row is walked through `children` like the statement, so the
+          // members the parser keeps in a field (a WINDOW definition, an
+          // APPLY lambda) are adopted here too.
+          if (row) registerFieldOnlyChildren(*row);
+          rows.push_back(std::move(row));
         }
       } else if (depth == 0 && tok.type != DB::TokenType::Whitespace
                  && tok.type != DB::TokenType::Comment && tok.type != DB::TokenType::Comma
@@ -1586,6 +1591,12 @@ std::optional<std::string> firstBareDeploymentIdentityName(const DB::ASTPtr &ast
     targets.insert(insert->database.get());
   }
   std::vector<const DB::IAST *> stack{ast.get()};
+  // An INSERT's parsed VALUES rows are expressions the Values reader
+  // evaluates: an `APPLY(f)` transformer inside a row's subquery names f as
+  // a string, which the token scan of the Values text below does not read.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) stack.push_back(row.get());
   while (!stack.empty()) {
     const DB::IAST *node = stack.back();
     stack.pop_back();
@@ -1674,6 +1685,10 @@ std::string deploymentIdentityCallMessage(const std::string &name) {
 std::optional<std::string> firstDeploymentIdentityColumn(const DB::ASTPtr &ast) {
   if (!ast) return std::nullopt;
   std::vector<const DB::IAST *> stack{ast.get()};
+  // An INSERT's parsed VALUES rows hold column references too.
+  const DB::ASTs rows = insertValuesRows(ast);
+  for (const auto &row : rows)
+    if (row) stack.push_back(row.get());
   while (!stack.empty()) {
     const DB::IAST *node = stack.back();
     stack.pop_back();
@@ -1794,7 +1809,10 @@ bool rejectStringLookups(const DB::ASTPtr &ast, const DB::ASTs &rows,
     response->set_message(stringLookupUnresolvedMessage(fn->name, lookupTarget(*fn)));
     return true;
   }
-  if (const auto *apply = findApplyLookup(*ast)) {
+  const DB::ASTColumnsApplyTransformer *apply = findApplyLookup(*ast);
+  for (const auto &row : rows)
+    if (!apply && row) apply = findApplyLookup(*row);
+  if (apply) {
     std::string target;
     if (apply->parameters && !apply->parameters->children.empty())
       target = stringLiteral(apply->parameters->children.front()).value_or("");
@@ -2684,15 +2702,18 @@ bool preflightTableReferences(const DB::ASTPtr &ast,
   // A lambda whose body holds a read it cannot carry (a query, an operator-form
   // IN, or a callable IN over a table identifier) is refused before any other
   // check, as rewriter-go's walkers refuse it (Task I3).
-  if (lambdaHoldsRefusableRead(*ast)) {
+  // An INSERT's VALUES rows and the text rewriter-go keeps opaque after a
+  // column list and a SETTINGS clause carry lambda / T2 / T3 / T6 findings
+  // too.
+  const auto values = insertValues(*ast);
+  if (lambdaHoldsRefusableRead(*ast)
+      || std::any_of(values.rows.begin(), values.rows.end(),
+                     [](const DB::ASTPtr &row) { return row && lambdaHoldsRefusableRead(*row); })) {
     response->set_code(rewriter::RewriteCode::UnsupportedStatement);
     response->set_message(std::string(active ? kStorageIntegrityUnmodelledMessage : kUnsupportedStatementMessage));
     return true;
   }
 
-  // An INSERT's VALUES rows and the text rewriter-go keeps opaque after a
-  // column list and a SETTINGS clause carry T2 / T3 / T6 findings too.
-  const auto values = insertValues(*ast);
   const auto *insert = ast->as<DB::ASTInsertQuery>();
   const auto opaque_text = insert ? opaqueInsertText(*insert, request->sql()) : std::nullopt;
   auto opaqueTextHoldsParameter = [&] {
