@@ -3,6 +3,10 @@
 #include <IO/WriteBufferFromString.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTDropQuery.h>
+#include <Parsers/ASTInsertQuery.h>
+#include <Parsers/ASTSelectIntersectExceptQuery.h>
+#include <Parsers/ASTSelectQuery.h>
+#include <Parsers/ASTSelectWithUnionQuery.h>
 #include <Parsers/IdentifierQuotingStyle.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
@@ -17,10 +21,13 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <algorithm>
+#include <vector>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
+#include "ASTTransformers.h"
 #include "handlers/common.h"
 #include "handlers/exists.h"
 #include "handlers/materialize.h"
@@ -404,6 +411,94 @@ void RewriterServiceImpl::doRewrite(
     rewriter_handlers::registerFieldOnlyChildren(*parsed_ast);
     DB::ASTPtr &ast = parsed_ast;
 
+    // Dynamic mode: a CommonTableExprRewrite option is applied before any
+    // policy. Its bodies are written into the WITH clauses of the SELECT the
+    // options apply to (a SELECT statement, or the body of an INSERT … SELECT,
+    // CREATE TABLE … AS SELECT or view), the result is formatted, and the
+    // request is answered as that statement with the other options. Every
+    // check, token scan and rewrite then reads what is emitted, with the
+    // scopes the WITH clauses give it; an unreferenced body is not emitted.
+    // The checks that compare a source text with its parse (a literal fold,
+    // `NOT (…)` precedence) and the forms the formatter does not print (a
+    // parametrised alias, a column's SETTINGS) cannot be made on the
+    // formatted text, so the statement and every body are refused for them
+    // here. Static and no-rewrite requests carry no policy and keep the
+    // option pipeline of the SELECT handler.
+    if (si_selection.mode == rewriter_handlers::TableRewriteMode::Dynamic) {
+      DB::ASTPtr select_tree;
+      if (ast->as<DB::ASTSelectWithUnionQuery>() || ast->as<DB::ASTSelectQuery>()
+          || ast->as<DB::ASTSelectIntersectExceptQuery>()) {
+        select_tree = ast;
+      } else if (const auto *insert = ast->as<DB::ASTInsertQuery>()) {
+        select_tree = insert->select;
+      } else if (const auto *create = ast->as<DB::ASTCreateQuery>(); create && create->select) {
+        for (const auto &child : create->children)
+          if (child.get() == create->select) select_tree = child;
+      }
+      const bool has_cte_option = std::any_of(request->options().begin(), request->options().end(), [](const auto &o) {
+        return o.op() == rewriter::RewriteOp::CommonTableExprRewrite;
+      });
+      if (select_tree && has_cte_option) {
+        const auto refuse = [&](rewriter::RewriteCode code, std::string message) {
+          response->set_code(code);
+          response->set_message(std::move(message));
+        };
+        std::vector<std::string> failed_aliases;
+        for (const auto &option : request->options()) {
+          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) continue;
+          std::map<std::string, DB::CommonTableExpr> cte_map;
+          std::unordered_map<std::string, DB::ASTPtr> bodies;
+          for (const auto &kv : option.common_table_expr_args().cte_map())
+            cte_map[kv.first] = {kv.second.alias(), kv.second.sql()};
+          for (const auto &[alias, cte] : cte_map) {
+            if (cte.sql.empty()) continue;
+            DB::ASTPtr body;
+            try {
+              DB::ParserQuery body_parser(cte.sql.data() + cte.sql.size(), false);
+              body = rewriter_handlers::parseBounded(body_parser, cte.sql.data(), cte.sql.data() + cte.sql.size());
+            } catch (const DB::Exception &) {
+            }
+            if (!body) {
+              failed_aliases.push_back(alias);
+              continue;
+            }
+            if (!body->as<DB::ASTSelectWithUnionQuery>() && !body->as<DB::ASTSelectQuery>()
+                && !body->as<DB::ASTSelectIntersectExceptQuery>())
+              return refuse(rewriter::RewriteCode::InvalidRewriteRequest,
+                            "common table expression \"" + alias + "\" is not a SELECT query");
+            const auto body_folds = rewriter_handlers::planLiteralFolds(body, cte.sql);
+            if (body_folds.refuse || !body_folds.folds.empty()
+                || rewriter_handlers::notCallPrecedenceDiverges(body, cte.sql))
+              return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                            std::string(rewriter_handlers::kUnsupportedStatementMessage));
+            rewriter_handlers::registerFieldOnlyChildren(*body);
+            bodies.emplace(alias, std::move(body));
+          }
+          DB::ASTRewriteCTETransformer transformer;
+          transformer.setCTEASTMap(bodies);
+          transformer.setCTEMap(cte_map);
+          transformer.transform(select_tree);
+        }
+        if (refuse_literal_fold || refuse_not_precedence || rewriter_handlers::columnDeclarationHasSettings(ast)
+            || rewriter_handlers::hasIdentifierQueryParameter(ast))
+          return refuse(rewriter::RewriteCode::UnsupportedStatement,
+                        std::string(rewriter_handlers::kUnsupportedStatementMessage));
+        RewriteSQLRequest inlined;
+        inlined.set_sql(rewriter_handlers::formatAst(ast));
+        inlined.set_refuse_metadata_access(refuse_metadata);
+        for (const auto &option : request->options())
+          if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) *inlined.add_options() = option;
+        RewriteSQLResponse inlined_response;
+        doRewrite(&inlined, &inlined_response);
+        response->CopyFrom(inlined_response);
+        for (const auto &alias : failed_aliases) response->add_failed_cte_aliases(alias);
+        if (response->code() != rewriter::RewriteCode::Success) response->set_sql_after_rewrite(original_query);
+        // The nested pass annotated its own refusal.
+        _si_annotate.args = nullptr;
+        return;
+      }
+    }
+
     // Surface the existence-check clause (IF NOT EXISTS / IF EXISTS) as a
     // pure syntactic property of the AST, before any handler runs — so it's
     // accurate even when the statement is later rejected. ASTDropQuery backs
@@ -559,48 +654,6 @@ void RewriterServiceImpl::doRewrite(
       else if (identifier_parameter)
         refuseAcceptedStatement(rewriter::RewriteCode::UnsupportedStatement,
                                 std::string(rewriter_handlers::kUnsupportedStatementMessage));
-    }
-    // A CommonTableExprRewrite body is caller SQL that becomes part of the
-    // statement, and the table-reference policy above read only the
-    // statement. Each body that parses (one that does not is skipped and
-    // reported in failed_cte_aliases) must be a SELECT this request's policy
-    // accepts on its own: the same preflight, handler guards and refusals,
-    // run on the body with the request's table option. Dynamic mode only,
-    // like the policy itself.
-    if (si_selection.mode == rewriter_handlers::TableRewriteMode::Dynamic
-        && response->code() == rewriter::RewriteCode::Success) {
-      std::multimap<std::string, const std::string *> bodies;  // by alias, for a stable answer
-      for (const auto &option : request->options()) {
-        if (option.op() != rewriter::RewriteOp::CommonTableExprRewrite) continue;
-        for (const auto &[alias, cte] : option.common_table_expr_args().cte_map())
-          if (!cte.sql().empty()) bodies.emplace(alias, &cte.sql());
-      }
-      RewriteSQLRequest body_request;
-      for (const auto &option : request->options())
-        if (!bodies.empty() && option.op() == rewriter::RewriteOp::TableNameRewrite) *body_request.add_options() = option;
-      body_request.set_refuse_metadata_access(refuse_metadata);
-      for (const auto &[alias, sql] : bodies) {
-        body_request.set_sql(*sql);
-        RewriteSQLResponse body_response;
-        doRewrite(&body_request, &body_response);
-        if (body_response.code() == rewriter::RewriteCode::Success) {
-          if (body_response.statement_type() == rewriter::STATEMENT_TYPE_SELECT) continue;
-          refuseAcceptedStatement(rewriter::RewriteCode::InvalidRewriteRequest,
-                                  "common table expression \"" + alias + "\" is not a SELECT query");
-          break;
-        }
-        if (body_response.code() == rewriter::RewriteCode::SyntaxError) {
-          bool parses = false;
-          try {
-            DB::ParserQuery body_parser(sql->data() + sql->size(), false);
-            parses = rewriter_handlers::parseBounded(body_parser, sql->data(), sql->data() + sql->size()) != nullptr;
-          } catch (const DB::Exception &) {
-          }
-          if (!parses) continue;
-        }
-        refuseAcceptedStatement(body_response.code(), body_response.message());
-        break;
-      }
     }
     // The rewrite options are caller input too: an injected CTE body or a map
     // target must not turn an accepted statement into a metadata read. The
