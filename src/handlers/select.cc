@@ -75,11 +75,17 @@ void populateAccessedTables(
   const TableRewriteSelection &selection,
   rewriter::RewriteSQLResponse *response) {
   for (const auto &[_, pair] : originals) {
+    const auto resolution = resolveAccessedTable(
+      pair.original_db, pair.original_table, selection);
+    // As recordAccessedTable: charged per record, none once the budget is
+    // spent.
+    if (!chargeRewriteExpansion(pair.original_db.size() + pair.original_table.size()
+                                + resolution.logical_database.size() + resolution.physical_database.size()
+                                + kRewriteExpansionNodeBytes))
+      return;
     auto *entry = response->add_original_accessed_tables();
     entry->set_original_database(pair.original_db);
     entry->set_original_table(pair.original_table);
-    const auto resolution = resolveAccessedTable(
-      pair.original_db, pair.original_table, selection);
     entry->set_logical_database(resolution.logical_database);
     entry->set_physical_database(resolution.physical_database);
     entry->set_is_remote(resolution.is_remote);

@@ -3,6 +3,7 @@
 
 #include <sstream>
 
+#include "handlers/common.h"
 #include "handlers/storage_integrity.h"
 #include "handlers/table_reference.h"
 
@@ -322,10 +323,16 @@ void recordAccessedTable(
   const std::string &origin_table,
   const TableRewriteSelection &selection) {
   if (origin_table.empty()) return;
+  const auto resolution = resolveAccessedTable(origin_db, origin_table, selection);
+  // The record copies the mapped names (option strings) once per target:
+  // charged to the request's expansion budget, and not made once it is
+  // spent (doRewrite refuses the request).
+  if (!chargeRewriteExpansion(origin_db.size() + origin_table.size() + resolution.logical_database.size()
+                              + resolution.physical_database.size() + kRewriteExpansionNodeBytes))
+    return;
   auto *entry = response->add_original_accessed_tables();
   entry->set_original_database(origin_db);
   entry->set_original_table(origin_table);
-  const auto resolution = resolveAccessedTable(origin_db, origin_table, selection);
   entry->set_logical_database(resolution.logical_database);
   entry->set_physical_database(resolution.physical_database);
   entry->set_is_remote(resolution.is_remote);

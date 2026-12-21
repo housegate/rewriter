@@ -1,5 +1,6 @@
 #include "rewriter.grpc.pb.h"
 #include "rewriter-server.h"
+#include "error_message_rewrite.h"
 #include "handlers/common.h"
 #include "handlers/name_rewrite.h"
 #include "handlers/storage_integrity.h"
@@ -14193,4 +14194,60 @@ TEST(RewriteHardening, CteOptionSourceSpellingsAndUnreferencedBodies) {
     if (want.code() == rewriter::RewriteCode::Success) EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
     EXPECT_EQ(AccessedEntries(resp), AccessedEntries(want));
   }
+}
+
+// The accessed-table records copy mapped names into the response once per
+// target: they draw on the request's expansion budget, and nothing is
+// recorded once it is spent.
+TEST(RewriteHardening, AccessedTableRecordsAreBudgeted) {
+  const std::string long_name(4000, 'x');
+  {
+    rewriter::RewriteSQLRequest options;
+    auto *dyn = AddTableRefOption(options, false);
+    (*dyn->mutable_database_map())["db1"] = long_name;
+    rewriter_handlers::TableRewriteSelection selection;
+    selection.mode = rewriter_handlers::TableRewriteMode::Dynamic;
+    selection.dynamic_args = dyn;
+    rewriter_error::WorkBudget budget(64 * 1024);
+    const rewriter_handlers::RewriteExpansionBudgetScope scope(&budget);
+    rewriter::RewriteSQLResponse resp;
+    for (int i = 0; i < 1000; ++i) rewriter_handlers::recordAccessedTable(&resp, "db1", "o", selection);
+    EXPECT_TRUE(budget.exhausted());
+    EXPECT_GT(resp.original_accessed_tables_size(), 0);
+    EXPECT_LE(resp.original_accessed_tables_size(), 16);
+  }
+  // End to end: a mapped name of 200 KiB under thousands of targets is
+  // refused without building a record per target.
+  const std::string huge(200 * 1024, 'x');
+  const auto request = [&](const std::string &sql, bool dynamic) {
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    if (dynamic) {
+      (*AddTableRefOption(req, false)->mutable_database_map())["db1"] = huge;
+    } else {
+      auto *opt = req.add_options();
+      opt->set_op(rewriter::RewriteOp::TableNameRewrite);
+      auto &target = (*opt->mutable_table_name_args()->mutable_static_args()->mutable_table_with_database_map())["a"];
+      target.set_database(huge);
+      target.set_table("t");
+    }
+    return req;
+  };
+  std::string rename = "RENAME TABLE db1.a0 TO db1.b0";
+  std::string select = "SELECT 1 FROM db1.a0";
+  for (int i = 1; i < 20000; ++i) {
+    rename += ", db1.a" + std::to_string(i) + " TO db1.b" + std::to_string(i);
+    select += ", db1.a" + std::to_string(i);
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  for (const auto &sql : {rename, select}) {
+    const auto resp = RunDirectRewrite(request(sql, true));
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::RewriteError) << resp.message();
+    EXPECT_EQ(resp.message(), "rewritten query exceeds maximum supported size");
+    EXPECT_EQ(resp.original_accessed_tables_size(), 0);
+  }
+  std::string static_rename = "RENAME TABLE a TO b";
+  for (int i = 1; i < 20000; ++i) static_rename += ", a TO b";
+  EXPECT_EQ(RunDirectRewrite(request(static_rename, false)).code(), rewriter::RewriteCode::RewriteError);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count(), 3000);
 }
