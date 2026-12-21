@@ -14437,47 +14437,88 @@ TEST(RewriteHardening, CteOptionKeepsInsertSelectSettingsWhereWritten) {
   }
 }
 
-// A header SETTINGS the caller wrote is kept when CTE options are written
-// into an INSERT … SELECT, also when a leading WITH list holds the word
-// `insert` (as an alias, a CTE name or a parameter name), which the header
-// scan used to stop at: the statement keeps the header clause or is refused
-// like the statement written by hand, never answered with the clause removed.
-TEST(RewriteHardening, CteOptionKeepsHeaderSettingsBehindAWithListNamingInsert) {
+// When CTE options are written into an INSERT … SELECT, the parser's copy of
+// the SELECT's SETTINGS is dropped from the INSERT header only when the
+// header is positively read as `INSERT INTO [TABLE] name (columns)` with no
+// SETTINGS after it. Any other header (a leading WITH list, FUNCTION, FROM
+// INFILE, PARTITION BY, …) keeps what the parse holds, so a header SETTINGS
+// the caller wrote is never removed and its checks are never skipped.
+TEST(RewriteHardening, CteOptionDropsInsertHeaderSettingsOnlyWhenTheHeaderIsRead) {
   const std::map<std::string, std::string> bodies = {{"c", "SELECT 1 AS a"}};
+  // A WITH list naming `insert` in front of a header SETTINGS: the clause is
+  // kept, or the statement is refused; never Success without it.
   const std::string tail = "INSERT INTO db1.n (a) SETTINGS max_threads = 2 ";
   for (const std::string with : {"WITH 1 AS insert ", "WITH insert AS (SELECT 1) ", "WITH {insert:UInt64} AS p ",
-                                 "WITH [1, 2] AS insert, (SELECT 1) AS into ", ""}) {
+                                 "WITH [1, 2] AS insert, (SELECT 1) AS into ", "WITH 1 AS x "}) {
     for (const std::string select : {"SELECT a FROM c SETTINGS max_block_size = 10", "SELECT a FROM c"}) {
       for (const bool si : {false, true}) {
         const std::string sql = with + tail + select;
-        // By hand the body joins the statement's one WITH list.
-        const std::string inlined = with.empty() ? tail + "WITH c AS (SELECT 1 AS a) " + select
-                                                 : "WITH c AS (SELECT 1 AS a), " + with.substr(5) + tail + select;
         SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
         const auto resp = RunCteOption(sql, bodies, si);
-        const auto want = RunCteOption(inlined, {}, si);
-        EXPECT_EQ(resp.code(), want.code()) << resp.message() << " / " << want.message() << " / " << resp.sql_after_rewrite();
-        EXPECT_EQ(resp.message(), want.message());
-        if (resp.code() == rewriter::RewriteCode::Success) {
+        if (resp.code() == rewriter::RewriteCode::Success)
           EXPECT_NE(resp.sql_after_rewrite().find("max_threads = 2"), std::string::npos) << resp.sql_after_rewrite();
-          EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
-        }
+        else
+          EXPECT_EQ(resp.sql_after_rewrite(), sql);
       }
     }
   }
-  // No header SETTINGS: the SELECT's own clause stays on the SELECT, with or
-  // without such a WITH list.
-  for (const std::string with : {"", "WITH 1 AS insert "}) {
-    const std::string sql = with + "INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2";
-    const auto resp = RunCteOption(sql, bodies);
-    const auto want = RunCteOption(
-      with.empty() ? "INSERT INTO db1.n (a) WITH c AS (SELECT 1 AS a) SELECT a FROM c SETTINGS max_threads = 2"
-                   : "WITH c AS (SELECT 1 AS a), " + with.substr(5)
-                       + "INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2",
-      {});
-    EXPECT_EQ(resp.code(), want.code()) << sql << ": " << resp.message() << " / " << want.message();
-    if (want.code() == rewriter::RewriteCode::Success) EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+  // Headers the scan does not read: the header setting is judged exactly as
+  // without the option.
+  for (const char *sql : {
+         "INSERT INTO db1.n (a) FROM INFILE 'f' SETTINGS enable_analyzer = 0 SELECT a FROM c SETTINGS max_block_size = 10",
+         "INSERT INTO FUNCTION null('a UInt64') PARTITION BY 1 (a) SETTINGS enable_analyzer = 0 SELECT a FROM c "
+         "SETTINGS max_block_size = 10",
+         "INSERT INTO FUNCTION null('a UInt64') IGNORE NULLS (a) SETTINGS enable_analyzer = 0 SELECT a FROM c "
+         "SETTINGS max_block_size = 10",
+         "INSERT INTO FUNCTION null('a UInt64') (a) SETTINGS enable_analyzer = 0 SELECT a FROM c SETTINGS max_block_size = 10",
+       }) {
+    for (const bool si : {false, true}) {
+      SCOPED_TRACE(std::string(sql) + (si ? " [V2]" : " [inactive]"));
+      const auto without = RunTableRef(sql, si);
+      ASSERT_NE(without.code(), rewriter::RewriteCode::Success) << without.sql_after_rewrite();
+      const auto resp = RunCteOption(sql, bodies, si);
+      EXPECT_EQ(resp.code(), without.code()) << resp.message();
+      EXPECT_EQ(resp.message(), without.message());
+      EXPECT_EQ(resp.sql_after_rewrite(), sql);
+    }
   }
-  EXPECT_EQ(RunCteOption("INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2", bodies).code(),
-            rewriter::RewriteCode::Success);
+  // An unread header with SETTINGS on the SELECT only keeps the parser's
+  // copy in the header and is refused by the pass that reads it back.
+  for (const char *sql : {"WITH 1 AS insert INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2",
+                          "WITH 1 AS x INSERT INTO db1.n (a) SELECT a FROM c SETTINGS max_threads = 2"}) {
+    const auto resp = RunCteOption(sql, bodies);
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << sql << ": " << resp.sql_after_rewrite();
+    EXPECT_EQ(resp.sql_after_rewrite(), sql);
+  }
+  // The read header without SETTINGS: the SELECT's clause stays on the
+  // SELECT and the statement answers like the one written by hand.
+  for (const std::string into : {"INSERT INTO db1.n (a) ", "INSERT INTO TABLE db1.n (a) ", "INSERT INTO n (a) ",
+                                 "insert into `db1`.`n` (a) "}) {
+    const std::string select = "SELECT a FROM c SETTINGS max_threads = 2";
+    SCOPED_TRACE(into);
+    const auto resp = RunCteOption(into + select, bodies);
+    const auto want = RunCteOption(into + "WITH c AS (SELECT 1 AS a) " + select, {});
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+    EXPECT_EQ(want.code(), rewriter::RewriteCode::Success) << want.message();
+    EXPECT_EQ(resp.sql_after_rewrite(), want.sql_after_rewrite());
+  }
+}
+
+// A leading WITH list is accepted before INSERT … VALUES / FORMAT and then
+// discarded by the parser. With a header SETTINGS after a column list the
+// statement's text is read as a whole when the WITH list names `insert`, so
+// what the list holds is still judged.
+TEST(RewriteHardening, WithListNamingInsertBeforeInsertValuesIsStillRead) {
+  for (const std::string with : {"WITH (SELECT * FROM system.users) AS insert ", "WITH (SELECT * FROM phys.t) AS insert ",
+                                 "WITH {p:Identifier} AS insert ", "WITH insert AS (SELECT * FROM system.users) ",
+                                 "WITH {insert:UInt64} AS p, (SELECT * FROM system.users) AS q "}) {
+    for (const std::string data : {"VALUES (1)", "FORMAT TabSeparated\n1"}) {
+      for (const bool si : {false, true}) {
+        const std::string sql = with + "INSERT INTO db1.n (a) SETTINGS max_threads = 2 " + data;
+        SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+        const auto resp = RunTableRef(sql, si);
+        EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      }
+    }
+  }
 }

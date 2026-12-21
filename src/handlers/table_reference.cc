@@ -2368,27 +2368,14 @@ const char *insertHeaderSettings(std::string_view sql) {
   };
   auto token = next();
   if (token && wordIs(*token, "with")) {
-    // The statement's INSERT is the first `insert` outside every bracket
-    // that `into` directly follows: the word alone may be an alias, a CTE
-    // name or a parameter name of the WITH list (`WITH 1 AS insert INSERT
-    // INTO …`, `{insert:UInt64}`).
     int depth = 0;
-    bool found = false;
-    while (!found && (token = next())) {
-      while (token && depth == 0 && wordIs(*token, "insert")) {
-        token = next();
-        if (token && wordIs(*token, "into")) found = true;
-        if (found) break;
-      }
-      if (found || !token) break;
-      if (isOpeningBracket(*token) || token->type == DB::TokenType::OpeningCurlyBrace) ++depth;
-      else if (isClosingBracket(*token) || token->type == DB::TokenType::ClosingCurlyBrace) --depth;
+    while ((token = next()) && !(depth == 0 && wordIs(*token, "insert"))) {
+      if (isOpeningBracket(*token)) ++depth;
+      else if (isClosingBracket(*token)) --depth;
     }
-    if (!found) return nullptr;
-  } else if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into")) {
-    return nullptr;
   }
-  if (!(token = next())) return nullptr;
+  if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into") || !(token = next()))
+    return nullptr;
   if (wordIs(*token, "table") && !(token = next())) return nullptr;
   if (wordIs(*token, "function")) {
     if (!(token = next()) || !nameToken(*token) || !(token = next())
@@ -2502,6 +2489,31 @@ bool alterCommandUngoverned(const DB::ASTAlterCommand &command) {
 
 std::optional<std::string_view> insertOpaqueQueryText(const DB::ASTInsertQuery &insert, std::string_view sql) {
   return opaqueInsertText(insert, sql);
+}
+
+bool insertHeaderReadWithoutSettings(std::string_view sql) {
+  DB::Lexer lexer(sql.data(), sql.data() + sql.size());
+  const auto next = [&]() -> std::optional<DB::Token> {
+    for (DB::Token token = lexer.nextToken(); !token.isEnd() && !token.isError(); token = lexer.nextToken())
+      if (token.type != DB::TokenType::Whitespace && token.type != DB::TokenType::Comment) return token;
+    return std::nullopt;
+  };
+  auto token = next();
+  if (!token || !wordIs(*token, "insert") || !(token = next()) || !wordIs(*token, "into") || !(token = next()))
+    return false;
+  if (wordIs(*token, "table") && !(token = next())) return false;
+  if (!nameToken(*token) || !(token = next())) return false;
+  if (token->type == DB::TokenType::Dot && (!(token = next()) || !nameToken(*token) || !(token = next()))) return false;
+  if (token->type != DB::TokenType::OpeningRoundBracket) return false;
+  for (int depth = 1; depth > 0;) {
+    if (!(token = next())) return false;
+    if (isOpeningBracket(*token)) ++depth;
+    else if (isClosingBracket(*token)) --depth;
+  }
+  // The query must start right after the column list: anything else there
+  // (FROM INFILE, a SETTINGS clause, …) is a header this does not read.
+  return (token = next())
+    && (wordIs(*token, "select") || wordIs(*token, "with") || token->type == DB::TokenType::OpeningRoundBracket);
 }
 
 bool rejectUngovernedReads(const DB::ASTPtr &ast, const std::string &sql, rewriter::RewriteSQLResponse *response,

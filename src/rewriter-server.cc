@@ -586,11 +586,13 @@ void RewriterServiceImpl::doRewrite(
           // The parser copies a SELECT's trailing SETTINGS into the INSERT,
           // and the formatter prints that copy in the header, right after a
           // column list, where it reads back as the opaque header-SETTINGS
-          // form. Unless the caller wrote a header SETTINGS, the copy is
-          // dropped: the clause stays on the SELECT, and the nested parse
-          // copies it again as it does for the statement written by hand.
+          // form. Only when the header is positively read with no SETTINGS
+          // of its own is the copy dropped: the clause stays on the SELECT,
+          // and the nested parse copies it again as it does for the
+          // statement written by hand. A header that is not read (a leading
+          // WITH list, FUNCTION, FROM INFILE, …) keeps what the parse holds.
           if (insert && insert->columns && insert->select && insert->settings_ast
-              && !rewriter_handlers::insertOpaqueQueryText(*insert, original_query)) {
+              && rewriter_handlers::insertHeaderReadWithoutSettings(original_query)) {
             insert->children.erase(std::remove(insert->children.begin(), insert->children.end(), insert->settings_ast),
                                    insert->children.end());
             insert->settings_ast = nullptr;

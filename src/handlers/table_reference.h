@@ -329,6 +329,14 @@ bool isStringLookupFunction(const std::string &name);
 // the statement; std::nullopt for every other INSERT.
 std::optional<std::string_view> insertOpaqueQueryText(const DB::ASTInsertQuery &insert, std::string_view sql);
 
+// Whether the text is positively read as `INSERT INTO [TABLE] name[.name]
+// (columns)` from its first token, with the query (SELECT, WITH or an
+// opening parenthesis) directly after the column list. false for every
+// header this does not read (a leading WITH list, FUNCTION, FROM INFILE,
+// anything between the name and the column list, a SETTINGS clause, a text
+// that does not tokenize), so false never means "no header SETTINGS".
+bool insertHeaderReadWithoutSettings(std::string_view sql);
+
 // An ALTER made only of the actions rewriter-go structures (ADD COLUMN, ADD
 // CONSTRAINT, DROP COLUMN); every other ALTER's actions are opaque text there.
 bool alterIsStructured(const DB::ASTAlterQuery &alter);
