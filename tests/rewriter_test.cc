@@ -14320,3 +14320,35 @@ TEST(RewriteHardening, ShadowedDynamicArgsRefuseProtectedDatabasesAndBadContract
     EXPECT_EQ(run("GRANT SELECT ON db1.o TO u", si, none).code(), rewriter::RewriteCode::Success);
   }
 }
+
+// Under contract V2 a plain multi-table DROP of an authorized
+// storage-integrity table reads every target before any is recorded. Past
+// the request's budget no accessed-table record is made, and nothing may
+// assume one was: the request is refused, with short names and with a long
+// mapped name.
+TEST(RewriteHardening, MultiTableDropPastTheBudgetIsRefusedCleanly) {
+  const auto drop = [](int targets, size_t mapped_bytes) {
+    std::string sql = "DROP TABLE db1.t";
+    for (int i = 1; i < targets; ++i) sql += ", db1.t";
+    rewriter::RewriteSQLRequest req;
+    req.set_sql(sql);
+    auto *dyn = AddTableRefOption(req, /*si=*/true);
+    if (mapped_bytes) {
+      const std::string physical(mapped_bytes, 'x');
+      (*dyn->mutable_database_map())["db1"] = physical;
+      dyn->add_protected_databases(physical);
+    }
+    return RunDirectRewrite(std::move(req));
+  };
+  for (const auto &[targets, mapped_bytes] : std::vector<std::pair<int, size_t>>{
+         {300000, 0}, {247000, 0}, {2000, 200 * 1024}, {170, 200 * 1024}}) {
+    SCOPED_TRACE(std::to_string(targets) + " targets, mapped name of " + std::to_string(mapped_bytes) + " bytes");
+    const auto resp = drop(targets, mapped_bytes);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::RewriteError) << resp.message();
+    EXPECT_EQ(resp.message(), "rewritten query exceeds maximum supported size");
+    EXPECT_EQ(resp.original_accessed_tables_size(), 0);
+  }
+  // A few targets are still dropped.
+  const auto small = drop(3, 0);
+  EXPECT_EQ(small.code(), rewriter::RewriteCode::Success) << small.message();
+}

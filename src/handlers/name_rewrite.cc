@@ -329,6 +329,7 @@ void recordAccessedTable(
   const std::string &origin_table,
   const TableRewriteSelection &selection) {
   if (origin_table.empty()) return;
+  if (rewrite_expansion_budget && rewrite_expansion_budget->exhausted()) return;
   const auto resolution = resolveAccessedTable(origin_db, origin_table, selection);
   // The record copies the mapped names (option strings) once per target:
   // charged to the request's expansion budget, and not made once it is
