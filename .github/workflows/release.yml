@@ -46,9 +46,9 @@ jobs:
     if: github.repository == 'housegate/rewriter' && github.ref == 'refs/heads/main' && github.actor != 'github-actions[bot]'
     environment: release
     runs-on: ubuntu-latest
-    # 90-minute lock wait + the 85-minute critical section, then the image copy
-    # from the build host and the ghcr.io push.
-    timeout-minutes: 195
+    # 90-minute lock wait + the 150-minute critical section, then cleanup,
+    # image copy from the build host, and the ghcr.io push.
+    timeout-minutes: 260
     # id-token: write lets the tailnet step mint a GitHub OIDC token; it is
     # exchanged for an ephemeral tailnet node and reaches no other service.
     permissions:
@@ -141,17 +141,36 @@ jobs:
 
           lock_path=$HOME/ci/rewriter-build-box.lock
           echo 'Waiting up to 90 minutes for the shared build-host lock.'
-          if ! flock --exclusive --wait 5400 --close "$lock_path" \
-            timeout --signal=TERM --kill-after=30s 85m \
-            bash -s -- "$ref" "$version" "$image_tar" "$5" <<'CRITICAL'
+          exec 9>>"$lock_path"
+          if ! flock --exclusive --wait 5400 9; then
+            echo 'error: failed to acquire build-host lock within 90 minutes' >&2
+            exit 1
+          fi
+          echo 'Acquired the shared build-box lock.'
+          # Share the host and lock with CI, but never reuse its checkout or compiler cache.
+          # Create and clean up the temporary checkout outside `timeout` so a timed-out
+          # build still removes its directory cleanly before releasing the host lock.
+          work=$(mktemp -d "$HOME/ci/release.XXXXXXXX")
+          cleanup_work() {
+            local rc=$?
+            set +e
+            trap - EXIT INT TERM HUP
+            rm -rf "$work"
+            exit "$rc"
+          }
+          trap cleanup_work EXIT INT TERM HUP
+          if ! timeout --signal=TERM --kill-after=30s 150m \
+            bash -s -- "$ref" "$version" "$image_tar" "$5" "$work" 9>&- <<'CRITICAL'
           set -euo pipefail
           export GIT_NO_REPLACE_OBJECTS=1
           ref=$1
           version=$2
           image_tar=$3
-          # Share the host and lock with CI, but never reuse its checkout or compiler cache.
-          work=$(mktemp -d "$HOME/ci/release.XXXXXXXX")
-          trap 'rm -rf "$work"' EXIT
+          work=$5
+          if [ -z "$work" ] || [ ! -d "$work" ]; then
+            echo 'error: release work directory is missing' >&2
+            exit 1
+          fi
           # The repository is public. No CI checkout or GitHub token is needed.
           git clone --no-checkout --single-branch --branch main --no-tags https://github.com/housegate/rewriter.git "$work/src"
           cd "$work/src"
@@ -227,7 +246,7 @@ jobs:
           git -C clickHouse checkout --detach --force "$expected_clickhouse" >/dev/null
           git -C clickHouse reset --hard "$expected_clickhouse" >/dev/null
           git -C clickHouse submodule sync --recursive >/dev/null
-          git -C clickHouse submodule update --init --recursive --force --depth=1 >/dev/null
+          git -C clickHouse submodule update --init --recursive --force --depth=1 --jobs 8 >/dev/null
           git -C clickHouse submodule foreach --quiet --recursive \
             'git reset --hard >/dev/null && git clean -ffdx >/dev/null'
           git -C clickHouse reset --hard "$expected_clickhouse" >/dev/null
@@ -1432,7 +1451,7 @@ jobs:
           ./scripts.sh docker push "$version"
           CRITICAL
           then
-            echo 'error: build-host lock wait or 85-minute critical section failed' >&2
+            echo 'error: 150-minute release critical section failed' >&2
             exit 1
           fi
           REMOTE
