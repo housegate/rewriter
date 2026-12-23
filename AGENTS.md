@@ -341,8 +341,10 @@ Secrets `TS_OIDC_CLIENT_ID` and `TS_AUDIENCE` name the federated identity;
 `BUILD_HOST_KNOWN_HOSTS` name the host as before.
 
 CI uses the `build-box` queue and releases use `rewriter-release` so that
-pending approvals do not hold up CI. Both jobs wait up to 90 minutes for
-the same host lock, then run for at most 85 minutes under that lock.
+pending approvals do not hold up CI. Under the shared host lock, CI runs
+for at most 85 minutes (waiting up to 160 minutes for a running release to
+finish) and cold releases run for at most 150 minutes (waiting up to 90
+minutes for a running CI job to finish).
 They share a Unix account, tailnet route and Docker daemon.
 Keep the protected `release` environment restricted to main with independent review and no bypass. Configure
 `RELEASE_IMAGE_REPOSITORY` only there. The host needs Clang 22, build
