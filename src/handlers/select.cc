@@ -1338,6 +1338,7 @@ DB::ASTPtr applyRewriteOptions(
       cte_transformer.setCTEASTMap(cte_ast_map);
       cte_transformer.setCTEMap(cte_map_);
       cte_transformer.transform(ast);
+      checkPolicyAstDepth(*ast, kMaxAstDepth);
 
       // If a TableNameRewrite was applied earlier in this option chain,
       // re-apply it now — CTE inlining can introduce new SELECT subqueries

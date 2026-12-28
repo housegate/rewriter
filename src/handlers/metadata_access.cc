@@ -304,6 +304,10 @@ bool stringLookupMayReachMetadata(const DB::ASTFunction &fn, const std::string &
 // refused outright.
 bool tableReaderMayReachMetadata(const DB::ASTFunction &fn, const std::string &name) {
   if (name.starts_with("timeseries") || name.starts_with("prometheusquery")) return true;
+  // clickhouse(…) addresses a ClickHouse server like remote(), and ENGINE =
+  // ExternalDistributed(…) wraps a MySQL / PostgreSQL connection. No caller
+  // needs either, so their arguments are not judged.
+  if (name == "clickhouse" || name == "externaldistributed") return true;
   static const std::unordered_set<std::string> readers = {"remote", "remotesecure", "cluster",
     "clusterallreplicas", "merge", "loop", "distributed", "buffer", "mysql", "postgresql", "mongodb", "jdbc",
     "odbc"};

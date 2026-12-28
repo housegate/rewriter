@@ -10,6 +10,7 @@
 #include <Parsers/ASTUseQuery.h>
 #include <Parsers/Access/ASTGrantQuery.h>
 #include <Parsers/IdentifierQuotingStyle.h>
+#include <Parsers/ASTParallelWithQuery.h>
 #include <Parsers/ParserQuery.h>
 #include <Parsers/parseQuery.h>
 #include <grpc++/grpc++.h>
@@ -539,6 +540,7 @@ void RewriterServiceImpl::doRewrite(
           transformer.setCTEASTMap(bodies);
           transformer.setCTEMap(cte_map);
           transformer.transform(select_tree);
+          rewriter_handlers::checkPolicyAstDepth(*select_tree, rewriter_handlers::kMaxAstDepth);
         }
         // The bodies the transformer wrote into the statement.
         std::unordered_set<const DB::IAST *> in_statement;
@@ -627,6 +629,16 @@ void RewriterServiceImpl::doRewrite(
         _si_annotate.args = nullptr;
         return;
       }
+    }
+
+    // `<statement> PARALLEL WITH <statement>` runs every statement of the
+    // chain and no handler reads more than one, so it is refused in every mode
+    // (rewriter-go's whole-statement parse gate). The dynamic-mode preflight
+    // refuses it as an unmodelled class with that mode's own message.
+    if (si_selection.mode != rewriter_handlers::TableRewriteMode::Dynamic && ast->as<DB::ASTParallelWithQuery>()) {
+      response->set_code(rewriter::RewriteCode::UnsupportedStatement);
+      response->set_message(std::string(rewriter_handlers::kUnsupportedStatementMessage));
+      return;
     }
 
     // Surface the existence-check clause (IF NOT EXISTS / IF EXISTS) as a

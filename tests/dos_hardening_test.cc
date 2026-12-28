@@ -345,6 +345,34 @@ TEST(ParseBounds, DeepCteBodyIsAFailedAlias) {
   for (const auto &alias : resp.failed_cte_aliases()) EXPECT_EQ(alias, "deep");
 }
 
+// Every body is shallow, but each one is written inside the one before it.
+TEST(ParseBounds, LongCteChainIsRefused) {
+  for (const bool dynamic : {false, true}) {
+    for (const auto &[length, accepted] : std::vector<std::pair<int, bool>>{{5, true}, {20000, false}}) {
+      SCOPED_TRACE(std::to_string(length) + (dynamic ? " [dynamic]" : " [static]"));
+      RewriteSQLRequest req;
+      req.set_sql("SELECT * FROM c0");
+      auto *opt = req.add_options();
+      opt->set_op(rewriter::RewriteOp::CommonTableExprRewrite);
+      auto &ctes = *opt->mutable_common_table_expr_args()->mutable_cte_map();
+      for (int i = 0; i < length; ++i) {
+        const std::string alias = "c" + std::to_string(i);
+        ctes[alias].set_alias(alias);
+        ctes[alias].set_sql(i + 1 < length ? "SELECT * FROM c" + std::to_string(i + 1) : "SELECT 1");
+      }
+      if (dynamic) {
+        auto *table = req.add_options();
+        table->set_op(rewriter::RewriteOp::TableNameRewrite);
+        (*table->mutable_table_name_args()->mutable_dynamic_args()->mutable_database_map())["db1"] = "phys";
+      }
+      RewriteSQLResponse resp;
+      RewriterServiceImpl service;
+      service.doRewrite(&req, &resp);
+      EXPECT_EQ(resp.code() == rewriter::RewriteCode::Success, accepted) << resp.message().substr(0, 300);
+    }
+  }
+}
+
 TEST(ParseBounds, OptimizeRefusesDeepSql) {
   rewriter::OptimizeRequest req;
   req.set_sql("SELECT 1" + repeat("+1", 200000));

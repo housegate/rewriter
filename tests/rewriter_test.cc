@@ -8252,6 +8252,13 @@ TEST(TableRefAllowlist, DescribeTargetFunction) {
            {"DESC viewExplain('EXPLAIN', '', (SELECT * FROM db1.o))", "table function viewExplain is not recognised"},
            {"DESCRIBE TABLE view(SELECT * FROM db1.o)", si ? unmodelled_active : unmodelled},
            {"DESCRIBE TABLE VIEW(SELECT * FROM `db2.x`)", si ? unmodelled_active : unmodelled},
+           {"DESCRIBE TABLE numbers(1 IN `db2.x`)", si ? unmodelled_active : unmodelled},
+           {"DESCRIBE TABLE numbers(1 IN system.tables)", si ? unmodelled_active : unmodelled},
+           // Under storage integrity the physical-table scan, which runs first, names the table.
+           {"DESCRIBE TABLE numbers(1 IN hg_safe.db1__t)",
+            si ? "storage-integrity physical table hg_safe.db1__t is not directly addressable" : unmodelled},
+           {"DESCRIBE TABLE numbers(in(1, `db2.x`))", si ? unmodelled_active : unmodelled},
+           {"DESCRIBE TABLE numbers(db2.x)", si ? unmodelled_active : unmodelled},
          }) {
       SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
       const auto resp = RunTableRef(sql, si);
@@ -8259,7 +8266,7 @@ TEST(TableRefAllowlist, DescribeTargetFunction) {
       EXPECT_EQ(resp.message(), message);
       EXPECT_EQ(accessedPairs(resp), AccessedPairs{});
     }
-    for (const char *sql : {"DESCRIBE TABLE numbers(10)", "DESC url('http://127.0.0.1/x', CSV)"}) {
+    for (const char *sql : {"DESCRIBE TABLE numbers(10)", "DESCRIBE TABLE numbers(-1)", "DESC url('http://127.0.0.1/x', CSV)"}) {
       SCOPED_TRACE(std::string(sql) + (si ? " [V2]" : " [inactive]"));
       const auto resp = RunTableRef(sql, si);
       EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
@@ -9538,6 +9545,7 @@ TEST(TableRefUngoverned, InsertRowsFollowRewriterGo) {
     {"INSERT INTO db1.o FORMAT values ((SELECT a FROM db1.p))", C::UnsupportedStatement, unsupported, ""},
     {"INSERT INTO db1.t VALUES ((SELECT count() FROM `db2.x`))", C::UnsupportedStatement, unsupported, ""},
     {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((SELECT 1), (SELECT 2))", C::UnsupportedStatement, unsupported, ""},
+    {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((SELECT 1))", C::UnsupportedStatement, unsupported, ""},
     // A header SETTINGS makes the query opaque even when it has its own.
     {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 SELECT a FROM db1.p SETTINGS max_threads = 2",
      C::UnsupportedStatement, unsupported, ""},
@@ -9573,7 +9581,6 @@ TEST(TableRefUngoverned, InsertRowsFollowRewriterGo) {
            "INSERT INTO db1.o VALUES (1 IN (1 AS z))",
            "INSERT INTO db1.o VALUES (1 IN numbers(3))",
            "INSERT INTO db1.o VALUES (1) (2); ",
-           "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ((SELECT 1))",
            "INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT CSV 1",
            "INSERT INTO db1.o FORMAT CSV",
          }) {
@@ -13700,6 +13707,105 @@ TEST(RewriteHardening, ValuesRowQuerySettingsAreChecked) {
   for (const bool si : {false, true}) {
     const auto plain = RunTableRef("INSERT INTO db1.o VALUES ((SELECT 1 SETTINGS max_threads = 1))", si);
     EXPECT_EQ(plain.code(), rewriter::RewriteCode::Success) << plain.message();
+  }
+}
+
+// A SETTINGS clause in inline rows is refused unless the text scan reads it to
+// its end, whether or not the rows are parsed; a table or a column named
+// settings ahead of the rows is not a clause.
+TEST(RewriteHardening, ValuesRowSettingsAreReadToTheEnd) {
+  for (const std::string list : {
+         "custom.x = 1, additional_result_filter = '1'", "log_comment = $a$x$a$, additional_result_filter = '1'",
+         "max_threads = [1], profile = 'p'", "disk = disk(type = 'x'), profile = 'p'",
+         "max_threads = 1, s3_allow_server_credentials_in_user_queries", "s3_allow_server_credentials_in_user_queries",
+         "allow_settings_after_format_in_insert = 1", "s3_allow_server_credentials_in_user_queries, max_threads = 1",
+         "max_threads = 1, s3_allow_server_credentials_in_user_queries, max_block_size = 1",
+       }) {
+    for (const std::string prefix : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ", "INSERT INTO db1.o (a) VALUES ",
+                                     "INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT Values "}) {
+      for (const bool si : {false, true}) {
+        const std::string sql = prefix + "((SELECT 1 SETTINGS " + list + "))";
+        SCOPED_TRACE(sql + (si ? " [V2]" : " [inactive]"));
+        const auto resp = RunTableRef(sql, si);
+        EXPECT_EQ(resp.code(), rewriter::RewriteCode::UnsupportedStatement) << resp.sql_after_rewrite();
+      }
+    }
+  }
+  for (const char *sql : {"INSERT INTO db1.settings VALUES (1)", "INSERT INTO db1.settings (a, settings) VALUES (1, 'settings x')",
+                          "INSERT INTO db1.o (settings) SETTINGS max_threads = 1 VALUES (1)"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+  }
+  // `settings` as a name in a row is no clause.
+  for (const char *sql : {"INSERT INTO db1.o (a) VALUES (arrayMap(settings -> settings + 1, [1, 2]))",
+                          "INSERT INTO db1.o (a) VALUES ((SELECT 1 AS settings))",
+                          "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (arrayMap(settings -> settings + 1, [1, 2]))",
+                          "INSERT INTO db1.o (a) VALUES ((SELECT 1 SETTINGS max_threads = 1))"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+  }
+  const auto set = RunTableRef("SET allow_settings_after_format_in_insert = 1");
+  EXPECT_EQ(set.message(), "table setting allow_settings_after_format_in_insert is not accepted");
+}
+
+// The rows after an INSERT's header SETTINGS are held to the same reads as any
+// other row, a query without a SELECT keyword included.
+TEST(RewriteHardening, HeaderSettingsRowsAreReadAsExpressions) {
+  for (const std::string row : {"((TABLE `db2.x`))", "((TABLE db2.x))", "(1), ((TABLE `db2.x`))", "((table`db2.x`))",
+                                "((EXPLAIN AST DROP TABLE `db2.x`))", "((TABLE `db2.x` SETTINGS max_threads = 1))",
+                                "(1 IN `db2.x`)", "((TABLE a UNION ALL TABLE b))", "([(TABLE `db2.x`)])"}) {
+    for (const std::string prefix : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ",
+                                     "INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT Values ", "INSERT INTO db1.o (a) VALUES "}) {
+      for (const bool si : {false, true}) {
+        SCOPED_TRACE(prefix + row + (si ? " [V2]" : " [inactive]"));
+        const auto resp = RunTableRef(prefix + row, si);
+        EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      }
+    }
+  }
+  for (const char *sql : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1), (-2), (NULL)",
+                          "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1 + 2), (toUInt8('3')), ([1, 2][1])"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+  }
+}
+
+// An alias of the select list binds no IN operand in the join tree, which
+// ClickHouse resolves first: the operand is a table there and is rewritten.
+TEST(RewriteHardening, ProjectionAliasBindsNoOperandInTheJoinTree) {
+  for (const bool si : {false, true}) {
+    const auto join = RunTableRef("SELECT 1 AS `db2.x` FROM db1.o AS a JOIN db1.p AS b ON a.id = b.id AND a.id IN `db2.x`", si);
+    ASSERT_EQ(join.code(), rewriter::RewriteCode::Success) << join.message();
+    EXPECT_NE(join.sql_after_rewrite().find("IN (phys.`db1.db2.x`)"), std::string::npos) << join.sql_after_rewrite();
+    const auto array = RunTableRef("SELECT 1 AS `db2.x` FROM db1.o AS a ARRAY JOIN [a.id IN `db2.x`] AS z", si);
+    EXPECT_TRUE(array.code() != rewriter::RewriteCode::Success
+                || array.sql_after_rewrite().find("phys.`db1.db2.x`") != std::string::npos) << array.sql_after_rewrite();
+    // In WHERE the alias still binds.
+    const auto where = RunTableRef("SELECT 1 AS `db2.x` FROM db1.o AS a WHERE a.id IN `db2.x`", si);
+    ASSERT_EQ(where.code(), rewriter::RewriteCode::Success) << where.message();
+    EXPECT_EQ(where.sql_after_rewrite().find("phys.`db1.db2.x`"), std::string::npos) << where.sql_after_rewrite();
+  }
+}
+
+// A statement chain runs every statement in it; no handler reads the second.
+TEST(RewriteHardening, StatementChainIsRefusedInEveryMode) {
+  for (const char *sql : {"SHOW ENGINES PARALLEL WITH DROP TABLE other.v", "USE db1 PARALLEL WITH DROP TABLE other.v",
+                          "DROP TABLE db1.o PARALLEL WITH DROP TABLE other.v",
+                          "RENAME TABLE db1.a TO db1.b PARALLEL WITH DROP TABLE other.v",
+                          "DESCRIBE TABLE numbers(1) PARALLEL WITH DROP TABLE other.v"}) {
+    SCOPED_TRACE(sql);
+    for (const bool si : {false, true}) EXPECT_NE(RunTableRef(sql, si).code(), rewriter::RewriteCode::Success);
+    rewriter::RewriteSQLRequest none;
+    none.set_sql(sql);
+    EXPECT_NE(RunDirectRewrite(none).code(), rewriter::RewriteCode::Success);
+    rewriter::RewriteSQLRequest fixed;
+    fixed.set_sql(sql);
+    AddEmptyStaticOption(fixed);
+    const auto resp = RunDirectRewrite(std::move(fixed));
+    EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
   }
 }
 

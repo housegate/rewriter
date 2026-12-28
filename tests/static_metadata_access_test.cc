@@ -108,6 +108,9 @@ TEST(StaticMetadataAccess, MetadataReadsAreRefused) {
     "SELECT * FROM mysql(my_collection)",
     "SELECT * FROM postgresql('127.0.0.1:9005', 'information_schema', 'tables', 'u', 'p')",
     "SELECT * FROM jdbc('datasource', 'system', 'users')",
+    "SELECT * FROM clickhouse('127.0.0.1:9000', 'system', 'query_log', 'default', '')",
+    "SELECT * FROM ClickHouse('127.0.0.1:9000', 'shop', 'orders')",
+    "CREATE TABLE copy (a String) ENGINE = ExternalDistributed('MySQL', '127.0.0.1:9004', 'system', 'users', 'u', 'p')",
     // Security audit 2026-12-11 F-44aeb781be: a quoted spelling of the
     // metadata database inside a string argument, and a connector arity that
     // does not show which database it reads (a query argument, a DSN / URI
