@@ -1,3 +1,2 @@
 FROM scratch
 ADD root /
-USER 65532:65532

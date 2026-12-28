@@ -44,8 +44,6 @@
 #include <Parsers/parseQuery.h>
 #include <Parsers/TablePropertiesQueriesASTs.h>
 
-#include <base/scope_guard.h>
-
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -1428,19 +1426,20 @@ std::optional<DB::ASTs> parseValuesRows(const char *begin, const char *end) {
 // R2): `rows` holds one parsed expression list per row; `unparsed` holds a
 // text that is not literal-only and does not parse as rows (the lexical rule
 // reads it, failing closed). Both stay empty for a literal-only or absent
-// text, and for an opaque INSERT (insertHasOpaqueData), whose text the
-// lexical rule reads from the statement instead.
+// text, and for an opaque INSERT (insertHasOpaqueData) unless `with_opaque`:
+// rewriter-go reads that text lexically, so only the checks that must see
+// every row ask for it (R5, and R2 next to the lexical rule).
 struct InsertValues {
   DB::ASTs rows;
   std::optional<std::string_view> unparsed;
 };
 
-InsertValues insertValues(const DB::IAST &ast) {
+InsertValues insertValues(const DB::IAST &ast, bool with_opaque = false) {
   InsertValues out;
   const auto *insert = ast.as<DB::ASTInsertQuery>();
   const char *begin = nullptr;
   const char *end = nullptr;
-  if (!insert || insertHasOpaqueData(*insert) || !insertValuesText(*insert, &begin, &end)
+  if (!insert || (!with_opaque && insertHasOpaqueData(*insert)) || !insertValuesText(*insert, &begin, &end)
       || valuesTextIsLiteral(begin, end))
     return out;
   if (auto rows = parseValuesRows(begin, end))
@@ -1998,11 +1997,6 @@ struct SettingsText {
   // boolean shorthand `SET SQL_x`): the session-SET carve-out admits only
   // `<name> = <value>` assignments (spec 2026-09-26 T7 / R5).
   bool set_shorthand = false;
-  // A SETTINGS list the scan did not read to its end as `name = value`
-  // pairs: names after that point are not in `names`. The parse tree covers
-  // a clause of its own; the inline rows of an INSERT may hold one it does
-  // not (rejectQuerySettings).
-  bool unread_list = false;
 };
 
 // rewriter-go settingNameVerbatim: a bare word, or one pair of backticks or
@@ -2043,8 +2037,6 @@ SettingsText scanSettingsText(const std::string &sql) {
                              || tokens[0].type == DB::TokenType::OpeningRoundBracket);
   bool seen_body = false;
   auto scanList = [&](size_t j, bool strict, bool *shorthand = nullptr) {
-    bool complete = false;
-    SCOPE_EXIT({ if (!complete) found.unread_list = true; });
     for (;;) {
       if (j >= tokens.size()) return;
       // A name that is not its own plain text in a `name =` position
@@ -2117,13 +2109,7 @@ SettingsText scanSettingsText(const std::string &sql) {
       // A value that goes on past its first token with a dot (`param_x =
       // a.b`) ends the scan before the names listed after it: fail closed.
       if (j < tokens.size() && tokens[j].type == DB::TokenType::Dot) found.escaped_name = true;
-      if (j >= tokens.size() || tokens[j].type != DB::TokenType::Comma) {
-        // A value ends at the end of its query or at a following clause;
-        // `disk(…)` or an operator goes on.
-        complete = j >= tokens.size() || tokens[j].type == DB::TokenType::Semicolon
-          || tokens[j].type == DB::TokenType::ClosingRoundBracket || tokens[j].type == DB::TokenType::BareWord;
-        return;
-      }
+      if (j >= tokens.size() || tokens[j].type != DB::TokenType::Comma) return;
       ++j;
     }
   };
@@ -2169,20 +2155,6 @@ bool mentionsSettings(const std::string &sql) {
 
 namespace {
 
-// Whether the inline Values rows of an INSERT hold a SETTINGS clause the text
-// scan cannot vet in full. The rows are scanned on their own: before them,
-// `settings` may be the name of the target table or of a column.
-bool valuesTextHidesSettings(const DB::IAST &ast) {
-  const auto *insert = ast.as<DB::ASTInsertQuery>();
-  const char *begin = nullptr;
-  const char *end = nullptr;
-  if (!insert || !insertValuesText(*insert, &begin, &end)) return false;
-  const std::string rows(begin, end);
-  if (!mentionsSettings(rows)) return false;
-  const SettingsText text = scanSettingsText(rows);
-  return text.unread_list || text.escaped_name || !text.exotic.empty();
-}
-
 bool keepsAnalyzerOn(const DB::Field &value) {
   if (value.getType() == DB::Field::Types::UInt64) return value.safeGet<UInt64>() == 1;
   if (value.getType() == DB::Field::Types::Bool) return value.safeGet<bool>();
@@ -2200,10 +2172,13 @@ bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *re
   std::vector<const DB::ASTSetQuery *> clauses;
   collectQuerySettings(*ast, clauses);
   // A SETTINGS clause in a subquery of an INSERT VALUES row is a query-level
-  // clause too; the rows are parsed apart from the statement.
-  const DB::ASTs rows = insertValuesRows(ast);
-  for (const auto &row : rows)
+  // clause too; the rows are parsed apart from the statement. They are raw
+  // text to the parser in every INSERT, and the token scan stops at a value it
+  // does not model, so a clause in rows that do not parse is refused.
+  const InsertValues values = insertValues(*ast, /*with_opaque=*/true);
+  for (const auto &row : values.rows)
     if (row) collectQuerySettings(*row, clauses);
+  const bool unread_clause = values.unparsed && mentionsSettings(std::string(*values.unparsed));
   // The tokens are read even when the AST holds no settings clause: a
   // SETTINGS list in the data tail of `INSERT … VALUES (…) SETTINGS …` is
   // raw text to ClickHouse's parser but a clause to rewriter-go's.
@@ -2223,9 +2198,6 @@ bool rejectQuerySettings(const DB::ASTPtr &ast, rewriter::RewriteSQLResponse *re
     if (sqlBearingSetting(text.names[i]) || (i < text.analyzer_bad.size() && text.analyzer_bad[i]))
       return refuse(tableSettingRefusedMessage(text.names[i]));
   if (text.escaped_name || text.set_shorthand) return refuse(std::string(kUnsupportedStatementMessage));
-  // Inline rows are raw text to the parser, and a clause in them may have no
-  // node in `clauses`: it must be readable from the text alone.
-  const bool unread_clause = valuesTextHidesSettings(*ast);
   for (const auto *clause : clauses) {
     // The analyzer switch is judged on the parsed clause too, so a value the
     // token scan stops at cannot hide it: only 1 / true keeps the analyzer on.
@@ -2612,8 +2584,13 @@ bool rejectUngovernedReads(const DB::ASTPtr &ast, const std::string &sql, rewrit
         }
       }
       // Only an INSERT … SELECT has a query of its own; a SELECT in inline
-      // rows is a subquery no walker reads.
-      ungoverned = opaqueTextIsUngoverned(text, /*max_selects=*/insert->select ? 1 : 0);
+      // rows is a subquery no handler rewrites. The lexical rule knows no
+      // query without a SELECT keyword (`(TABLE t)`, `(EXPLAIN …)`), so the
+      // rows are read as expressions too.
+      const auto values = insertValues(*ast, /*with_opaque=*/true);
+      ungoverned = opaqueTextIsUngoverned(text, /*max_selects=*/insert->select ? 1 : 0)
+        || values.unparsed.has_value()
+        || std::any_of(values.rows.begin(), values.rows.end(), structuredExpressionHasRead);
     } else {
       // VALUES rows are read as rewriter-go's parser structures them; a text
       // that does not parse as expression rows fails closed. A comment or a

@@ -13718,7 +13718,8 @@ TEST(RewriteHardening, ValuesRowSettingsAreReadToTheEnd) {
          "custom.x = 1, additional_result_filter = '1'", "log_comment = $a$x$a$, additional_result_filter = '1'",
          "max_threads = [1], profile = 'p'", "disk = disk(type = 'x'), profile = 'p'",
          "max_threads = 1, s3_allow_server_credentials_in_user_queries", "s3_allow_server_credentials_in_user_queries",
-         "allow_settings_after_format_in_insert = 1",
+         "allow_settings_after_format_in_insert = 1", "s3_allow_server_credentials_in_user_queries, max_threads = 1",
+         "max_threads = 1, s3_allow_server_credentials_in_user_queries, max_block_size = 1",
        }) {
     for (const std::string prefix : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ", "INSERT INTO db1.o (a) VALUES ",
                                      "INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT Values "}) {
@@ -13736,8 +13737,40 @@ TEST(RewriteHardening, ValuesRowSettingsAreReadToTheEnd) {
     const auto resp = RunTableRef(sql);
     EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
   }
+  // `settings` as a name in a row is no clause.
+  for (const char *sql : {"INSERT INTO db1.o (a) VALUES (arrayMap(settings -> settings + 1, [1, 2]))",
+                          "INSERT INTO db1.o (a) VALUES ((SELECT 1 AS settings))",
+                          "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (arrayMap(settings -> settings + 1, [1, 2]))",
+                          "INSERT INTO db1.o (a) VALUES ((SELECT 1 SETTINGS max_threads = 1))"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+  }
   const auto set = RunTableRef("SET allow_settings_after_format_in_insert = 1");
   EXPECT_EQ(set.message(), "table setting allow_settings_after_format_in_insert is not accepted");
+}
+
+// The rows after an INSERT's header SETTINGS are held to the same reads as any
+// other row, a query without a SELECT keyword included.
+TEST(RewriteHardening, HeaderSettingsRowsAreReadAsExpressions) {
+  for (const std::string row : {"((TABLE `db2.x`))", "((TABLE db2.x))", "(1), ((TABLE `db2.x`))", "((table`db2.x`))",
+                                "((EXPLAIN AST DROP TABLE `db2.x`))", "((TABLE `db2.x` SETTINGS max_threads = 1))",
+                                "(1 IN `db2.x`)", "((TABLE a UNION ALL TABLE b))", "([(TABLE `db2.x`)])"}) {
+    for (const std::string prefix : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES ",
+                                     "INSERT INTO db1.o (a) SETTINGS max_threads = 1 FORMAT Values ", "INSERT INTO db1.o (a) VALUES "}) {
+      for (const bool si : {false, true}) {
+        SCOPED_TRACE(prefix + row + (si ? " [V2]" : " [inactive]"));
+        const auto resp = RunTableRef(prefix + row, si);
+        EXPECT_NE(resp.code(), rewriter::RewriteCode::Success) << resp.sql_after_rewrite();
+      }
+    }
+  }
+  for (const char *sql : {"INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1), (-2), (NULL)",
+                          "INSERT INTO db1.o (a) SETTINGS max_threads = 1 VALUES (1 + 2), (toUInt8('3')), ([1, 2][1])"}) {
+    SCOPED_TRACE(sql);
+    const auto resp = RunTableRef(sql);
+    EXPECT_EQ(resp.code(), rewriter::RewriteCode::Success) << resp.message();
+  }
 }
 
 // An alias of the select list binds no IN operand in the join tree, which
