@@ -180,7 +180,9 @@ private:
     const DB::ASTSelectQuery *select_ast, const std::unordered_set<String> &used_key) const;
   std::unordered_set<String> collectCTEKeysForSelect(
     const DB::ASTSelectQuery *select_ast, std::unordered_map<String, bool> &used_cte_key_map) const;
-  void injectOnce(const ASTPtr &ast, std::unordered_map<String, bool> &used_cte_key_map) const;
+  // Throws TOO_DEEP_AST once `depth` reaches the depth the statement parser
+  // itself allows: a chain of option bodies nests one inside the other.
+  void injectOnce(const ASTPtr &ast, std::unordered_map<String, bool> &used_cte_key_map, size_t depth) const;
   void mergeWithIntoSelect(ASTSelectQuery *sel, ASTPtr &new_list) const;
 
   std::unordered_map<String, ASTPtr> cte_ast_map;

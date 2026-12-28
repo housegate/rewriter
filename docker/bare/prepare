@@ -57,12 +57,14 @@ else
   exit 1
 fi
 
-# DNS config (usually present on macOS too).
-if [ -f /etc/resolv.conf ]; then
-  cp /etc/resolv.conf etc/
-else
-  echo "-> No /etc/resolv.conf, skipped"
-fi
+# No /etc/resolv.conf: the container runtime mounts its own, and a copy would
+# publish the build host's DNS configuration.
+
+# The image runs as an unprivileged user (Dockerfile): the build host's umask
+# must not decide whether it can read the files.
+chmod 755 clickhousegate_rewriter
+chmod -R go+rX .
+chmod 1777 tmp
 
 # strip (may fail on macOS; swallow the error and continue).
 strip clickhousegate_rewriter 2>/dev/null || echo "-> strip failed or skipped"

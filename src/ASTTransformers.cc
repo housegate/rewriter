@@ -236,12 +236,14 @@ void ASTRewriteCTETransformer::format(WriteBuffer &ostr, const FormatSettings &s
 void ASTRewriteCTETransformer::transform(ASTPtr &ast) const {
   if (cte_map.empty() || !ast) return;
   std::unordered_map<String, bool> used_cte_key_map;
-  injectOnce(ast, used_cte_key_map);
+  injectOnce(ast, used_cte_key_map, 0);
 }
 
 void ASTRewriteCTETransformer::injectOnce(
-  const ASTPtr &ast, std::unordered_map<String, bool> &used_cte_key_map) const {
+  const ASTPtr &ast, std::unordered_map<String, bool> &used_cte_key_map, size_t depth) const {
   if (!ast) return;
+  if (depth >= rewriter_handlers::kMaxAstDepth)
+    throw DB::Exception(DB::ErrorCodes::TOO_DEEP_AST, "AST is too deep. Maximum: {}", rewriter_handlers::kMaxAstDepth);
 
   if (auto *select = ast->as<DB::ASTSelectQuery>()) {
     const auto used_key = collectCTEKeysForSelect(select, used_cte_key_map);
@@ -251,7 +253,7 @@ void ASTRewriteCTETransformer::injectOnce(
     }
     mergeWithIntoSelect(select /*ASTSelectQuery**/, with_list /*ASTPtr&*/);
   }
-  for (auto &child : ast->children) { injectOnce(child, used_cte_key_map); }
+  for (auto &child : ast->children) { injectOnce(child, used_cte_key_map, depth + 1); }
 }
 
 std::unordered_set<String> ASTRewriteCTETransformer::collectCTEKeysForSelect(

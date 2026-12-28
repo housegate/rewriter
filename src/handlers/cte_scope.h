@@ -379,10 +379,14 @@ CTEAliasScope visitChildrenWithCTEVisibility(
       if (!select->recursive_with) declareCTEAlias(child, scope);
     }
   }
+  // The join tree (JOIN … ON, ARRAY JOIN) is resolved before the projection:
+  // an alias of the select list binds no IN operand there.
+  const CTEAliasScope tables_scope = scope;
+  const auto tables = select->tables();
   collectProjectionAliases(*select, scope);
   for (const auto &child : node.children) {
     if (with_expr && child.get() == with_expr.get()) continue;
-    visitor(child, scope);
+    visitor(child, tables && child.get() == tables.get() ? tables_scope : scope);
   }
   return scope;
 }
